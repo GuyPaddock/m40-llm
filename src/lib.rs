@@ -5,6 +5,7 @@
 pub mod cli;
 pub mod cuda;
 pub mod decode_batch;
+pub mod gemma4;
 pub mod gguf;
 pub mod infer;
 
