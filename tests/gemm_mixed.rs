@@ -3,7 +3,7 @@
 mod cuda_env;
 
 use anyhow::Result;
-// CudaContext not used directly in this test
+use m40_llm::cuda::DeviceBuffer;
 use std::ffi::c_void;
 
 fn f32s_to_bytes(vals: &[f32]) -> Vec<u8> {
@@ -209,6 +209,59 @@ fn gemm_f32xf16_gguf_f32_rectangular_1x3x2() -> Result<()> {
         ctx.device_free(da)?;
         ctx.device_free(db)?;
         ctx.device_free(dc)?;
+    }
+    Ok(())
+}
+
+/// Repeated uploads must make the current GGUF weights available immediately
+/// to the prefill stream, including the projection shape from issue #36.
+#[test]
+#[ignore = "requires M40 hardware"]
+fn test_repeated_gguf_upload_is_ready_for_f16_projection() -> Result<()> {
+    let ctx = cuda_env::ctx_m40()?;
+    cuda_env::require_sm52(&ctx)?;
+
+    let width = 3072;
+    let input = vec![1.0; width];
+    let input_bytes = f32s_to_bytes(&input);
+    let device_input = DeviceBuffer::new_tagged(&ctx, input_bytes.len(), "upload:input")?;
+    let device_output = DeviceBuffer::new_tagged(&ctx, input_bytes.len(), "upload:output")?;
+    let mut output_bytes = vec![0; input_bytes.len()];
+    let mut weights = vec![0.0; width * width];
+    let mut weight_bytes = f32s_to_halves_bytes(&weights);
+    unsafe {
+        ctx.memcpy_h2d(
+            device_input.as_mut_ptr(),
+            input_bytes.as_ptr().cast(),
+            input_bytes.len(),
+        )?;
+    }
+
+    for scale in [0.25, -0.5, 1.0] {
+        for (column_index, column) in weights.chunks_exact_mut(width).enumerate() {
+            column.fill(scale * (column_index % 3) as f32);
+        }
+        for (encoded, weight) in weight_bytes.chunks_exact_mut(2).zip(&weights) {
+            encoded.copy_from_slice(&half::f16::from_f32(*weight).to_le_bytes());
+        }
+        let device_weights = ctx.upload_weights(&weight_bytes)?;
+        unsafe {
+            ctx.gemm_f32xf16_gguf_f32(
+                device_input.as_ptr(),
+                device_weights,
+                device_output.as_mut_ptr(),
+                1,
+                width as i32,
+                width as i32,
+            )?;
+            ctx.memcpy_d2h(
+                output_bytes.as_mut_ptr().cast(),
+                device_output.as_ptr(),
+                output_bytes.len(),
+            )?;
+        }
+        let expected = cpu_gguf_gemm_f32(&input, &weights, 1, width, width);
+        assert_eq!(bytes_to_f32s(&output_bytes), expected);
     }
     Ok(())
 }
