@@ -213,7 +213,10 @@ fn gemm_f32xf16_gguf_f32_rectangular_1x3x2() -> Result<()> {
     Ok(())
 }
 
+/// Preserve GGUF matrix layout with the cuBLAS FP32 backend.
+#[cfg(have_cublas)]
 #[test]
+#[ignore = "requires M40/cuBLAS hardware"]
 fn materialized_gguf_f32_sgemm_matches_cpu_rectangular_2x3x4() -> Result<()> {
     let ctx = match cuda_env::ctx_m40_or_skip() {
         Some(ctx) => ctx,

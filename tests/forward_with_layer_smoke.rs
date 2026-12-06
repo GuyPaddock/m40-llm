@@ -9,6 +9,8 @@ use m40_llm::cuda::CudaStream;
 use m40_llm::decode_session::DecodeSession;
 use m40_llm::gguf::{GgmlDType, GgufModel, GgufScalar, GgufTensor, GgufValue};
 use m40_llm::infer::LoadedModel;
+#[cfg(have_cublas)]
+use m40_llm::kv_compression::ScopedRuntimeConfig;
 use m40_llm::kv_compression::{
     set_runtime_config, KvCompressMode, KvCompressionConfig, KvRepresentativePolicy,
 };
@@ -835,8 +837,12 @@ fn packed_then_compress_prefill_matches_sequential_block_select_lossy_stride_rep
     )
 }
 
+/// Match ordinary dense forward when the graph captures cuBLAS projections.
+#[cfg(have_cublas)]
 #[test]
+#[ignore = "requires M40/cuBLAS hardware"]
 fn cuda_graph_replays_forward_one_token_with_layer() -> Result<()> {
+    let _runtime_config = ScopedRuntimeConfig::new(KvCompressionConfig::dense_reference());
     let ctx = match cuda_env::ctx_m40_or_skip() {
         Some(ctx) => ctx,
         None => return Ok(()),
@@ -913,8 +919,12 @@ fn cuda_graph_replays_forward_one_token_with_layer() -> Result<()> {
     Ok(())
 }
 
+/// Replay the single-layer dense decode graph with cuBLAS projections.
+#[cfg(have_cublas)]
 #[test]
+#[ignore = "requires M40/cuBLAS hardware"]
 fn decode_session_uses_one_layer_graph_when_enabled() -> Result<()> {
+    let _runtime_config = ScopedRuntimeConfig::new(KvCompressionConfig::dense_reference());
     struct EnvGuard;
     impl Drop for EnvGuard {
         fn drop(&mut self) {
@@ -974,8 +984,12 @@ fn decode_session_uses_one_layer_graph_when_enabled() -> Result<()> {
     Ok(())
 }
 
+/// Replay the multilayer dense decode graph with cuBLAS projections.
+#[cfg(have_cublas)]
 #[test]
+#[ignore = "requires M40/cuBLAS hardware"]
 fn decode_session_uses_multilayer_graph_when_enabled() -> Result<()> {
+    let _runtime_config = ScopedRuntimeConfig::new(KvCompressionConfig::dense_reference());
     struct EnvGuard;
     impl Drop for EnvGuard {
         fn drop(&mut self) {
@@ -1035,8 +1049,12 @@ fn decode_session_uses_multilayer_graph_when_enabled() -> Result<()> {
     Ok(())
 }
 
+/// Observe completion and the logits wait on timed dense graph replay.
+#[cfg(have_cublas)]
 #[test]
+#[ignore = "requires M40/cuBLAS hardware"]
 fn decode_session_graph_diagnostic_sync_records_timed_replay() -> Result<()> {
+    let _runtime_config = ScopedRuntimeConfig::new(KvCompressionConfig::dense_reference());
     struct EnvGuard;
     impl Drop for EnvGuard {
         fn drop(&mut self) {
