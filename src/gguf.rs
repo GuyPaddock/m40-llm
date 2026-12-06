@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek};
+use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 
 // Optional extended GGUF support is provided in `gguf_ext` feature/module.
@@ -170,7 +170,8 @@ impl GgufModel {
 
 /// Public entry point: parse GGUF headers & tensor descriptors from file.
 pub fn load_gguf(path: &Path) -> Result<GgufModel> {
-    let mut f = File::open(path).with_context(|| format!("failed to open GGUF file {:?}", path))?;
+    let file = File::open(path).with_context(|| format!("failed to open GGUF file {:?}", path))?;
+    let mut f = BufReader::new(file);
 
     // 1. Magic
     let mut magic = [0u8; 4];
@@ -251,7 +252,7 @@ pub fn load_gguf(path: &Path) -> Result<GgufModel> {
     // omitted padding, so when the key is absent we only apply the default if
     // the aligned payload still fits in the file.
     let tensor_info_end = f.stream_position()?;
-    let file_len = f.metadata()?.len();
+    let file_len = f.get_ref().metadata()?.len();
     let max_tensor_end = tensors
         .iter()
         .filter_map(tensor_payload_end)
