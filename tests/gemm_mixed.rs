@@ -266,6 +266,33 @@ fn test_repeated_gguf_upload_is_ready_for_f16_projection() -> Result<()> {
     Ok(())
 }
 
+/// A failed optional allocation must leave existing weights usable by the
+/// GGUF F16 projection fallback without an intervening CUDA operation.
+#[test]
+#[ignore = "requires M40 hardware"]
+fn test_f16_projection_survives_allocation_failure() -> Result<()> {
+    let ctx = cuda_env::ctx_m40()?;
+    cuda_env::require_sm52(&ctx)?;
+
+    let input = DeviceBuffer::new_tagged(&ctx, 8, "allocation fallback:input")?;
+    let output = DeviceBuffer::new_tagged(&ctx, 8, "allocation fallback:output")?;
+    let activations = [2.0_f32, 3.0];
+    let mut result = [0.0_f32; 2];
+    unsafe {
+        ctx.memcpy_h2d(input.as_mut_ptr(), activations.as_ptr().cast(), 8)?;
+    }
+    let weights = ctx.upload_weights(&f32s_to_halves_bytes(&[1.0, 2.0, 3.0, 4.0]))?;
+
+    let allocation = DeviceBuffer::new_tagged(&ctx, usize::MAX, "allocation fallback:oversized");
+    assert!(allocation.is_err());
+    unsafe {
+        ctx.gemm_f32xf16_gguf_f32(input.as_ptr(), weights, output.as_mut_ptr(), 1, 2, 2)?;
+        ctx.memcpy_d2h(result.as_mut_ptr().cast(), output.as_ptr(), 8)?;
+    }
+    assert_eq!(result, [8.0, 18.0]);
+    Ok(())
+}
+
 /// Preserve GGUF matrix layout with the cuBLAS FP32 backend.
 #[cfg(have_cublas)]
 #[test]

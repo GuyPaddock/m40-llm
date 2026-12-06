@@ -304,6 +304,11 @@ extern "C" {
         if (ensure_device(ctx) != 0) return -2;
         void* d = nullptr;
         cudaError_t err = cudaMalloc(&d, bytes);
+        if (err == cudaErrorMemoryAllocation && cudaPeekAtLastError() == err) {
+            // The caller handles this allocation failure. Do not let its
+            // sticky status masquerade as an error in the fallback kernel.
+            cudaGetLastError();
+        }
         if (err != cudaSuccess) return -3;
         *out_ptr = d;
         return 0;
