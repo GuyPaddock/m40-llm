@@ -304,6 +304,11 @@ extern "C" {
         if (ensure_device(ctx) != 0) return -2;
         void* d = nullptr;
         cudaError_t err = cudaMalloc(&d, bytes);
+        if (err == cudaErrorMemoryAllocation && cudaPeekAtLastError() == err) {
+            // The caller handles this allocation failure. Do not let its
+            // sticky status masquerade as an error in the fallback kernel.
+            cudaGetLastError();
+        }
         if (err != cudaSuccess) return -3;
         *out_ptr = d;
         return 0;
@@ -1271,19 +1276,34 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
         size_t num_bytes,
         void** out_device_ptr) {
         if (!ctx || !host_ptr || !out_device_ptr) return -1;
-
-        // Register memory if coming from mmap
-        cudaHostRegister((void*)host_ptr, num_bytes, cudaHostRegisterDefault);
-        
+        *out_device_ptr = nullptr;
+        if (ensure_device(ctx) != 0) return -4;
         void* d_ptr = nullptr;
         cudaError_t err = cudaMalloc(&d_ptr, num_bytes);
         if (err != cudaSuccess) {
             fprintf(stderr, "cudaMalloc failed: %s\n", cudaGetErrorString(err));
             return -2;
         }
+        // Registration is optional. Clear its error before using pageable or
+        // already registered memory, and release only our own registration.
+        void* host_memory = const_cast<void*>(host_ptr);
+        const bool is_registered_for_upload =
+            cudaHostRegister(host_memory, num_bytes, cudaHostRegisterDefault) == cudaSuccess;
+        if (!is_registered_for_upload) {
+            cudaGetLastError();
+        }
         err = cudaMemcpy(d_ptr, host_ptr, num_bytes, cudaMemcpyHostToDevice);
+        if (err == cudaSuccess) {
+            // Pageable H2D can return after staging. Both consumers use
+            // nonblocking streams, so wait for the default stream here.
+            err = cudaStreamSynchronize(nullptr);
+        }
+        if (is_registered_for_upload) {
+            const cudaError_t unregister_error = cudaHostUnregister(host_memory);
+            if (err == cudaSuccess) err = unregister_error;
+        }
         if (err != cudaSuccess) {
-            fprintf(stderr, "cudaMemcpy failed: %s\n", cudaGetErrorString(err));
+            fprintf(stderr, "weight upload failed: %s: %s\n", cudaGetErrorName(err), cudaGetErrorString(err));
             cudaFree(d_ptr);
             return -3;
         }
@@ -5188,9 +5208,15 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
         dim3 grid((N + block.x - 1) / block.x, (M + block.y - 1) / block.y);
         gemm_f32xf16_gguf_f32_kernel<<<grid, block, 0, ctx->prefill_stream>>>(A, B, C, M, N, K);
         cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess) return -2;
+        if (err != cudaSuccess) {
+            fprintf(stderr, "GGUF F16 GEMM launch check failed: %s: %s\n", cudaGetErrorName(err), cudaGetErrorString(err));
+            return -2;
+        }
         err = cudaStreamSynchronize(ctx->prefill_stream);
-        if (err != cudaSuccess) return -3;
+        if (err != cudaSuccess) {
+            fprintf(stderr, "GGUF F16 GEMM synchronization failed: %s: %s\n", cudaGetErrorName(err), cudaGetErrorString(err));
+            return -3;
+        }
         return 0;
     }
 

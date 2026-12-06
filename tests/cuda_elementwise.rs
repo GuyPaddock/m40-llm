@@ -6,6 +6,7 @@ use anyhow::Result;
 use m40_llm::cuda::CudaStream;
 use std::ffi::c_void;
 
+#[cfg(have_cublas)]
 fn f32s_to_halves_bytes(values: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(std::mem::size_of_val(values) / 2);
     for value in values {
@@ -22,6 +23,7 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
     out
 }
 
+#[cfg(have_cublas)]
 fn cpu_gguf_gemm_f32(a: &[f32], b: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
     let mut c = vec![0.0f32; m * n];
     for row in 0..m {
@@ -265,7 +267,10 @@ fn cuda_graph_replays_decode_elementwise_work() -> Result<()> {
     Ok(())
 }
 
+/// Replay a layer's captured cuBLAS projections and match ordinary GEMM outputs.
+#[cfg(have_cublas)]
 #[test]
+#[ignore = "requires M40/cuBLAS hardware"]
 fn cuda_graph_replays_one_layer_projection_gemms() -> Result<()> {
     let ctx = match cuda_env::ctx_m40_or_skip() {
         Some(c) => c,
@@ -448,7 +453,10 @@ fn cuda_graph_replays_one_layer_projection_gemms() -> Result<()> {
     Ok(())
 }
 
+/// Replay cuBLAS work that consumes data from the decode stream in capture order.
+#[cfg(have_cublas)]
 #[test]
+#[ignore = "requires M40/cuBLAS hardware"]
 fn cuda_graph_replays_cross_stream_decode_gemm_segment() -> Result<()> {
     let ctx = match cuda_env::ctx_m40_or_skip() {
         Some(c) => c,
@@ -572,7 +580,10 @@ fn cuda_graph_replays_cross_stream_decode_gemm_segment() -> Result<()> {
     Ok(())
 }
 
+/// Honor a decode-to-prefill dependency before cuBLAS consumes the input.
+#[cfg(have_cublas)]
 #[test]
+#[ignore = "requires M40/cuBLAS hardware"]
 fn stream_wait_allows_prefill_gemm_to_consume_decode_swiglu() -> Result<()> {
     let ctx = match cuda_env::ctx_m40_or_skip() {
         Some(c) => c,
