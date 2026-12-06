@@ -160,6 +160,8 @@ budget. Use `--max-context-tokens` to lower it. Sliding-window layers retain
 `--prompt-format raw` for a preformatted text prompt. The Gemma 4 path uses
 exact attention by default and accepts `--kv-compress-mode off`.
 
+See [M40 validation for the two Gemma 4 checkpoints](docs/gemma4_validation.md).
+
 ## Experimental Features
 
 These areas are active research and should be treated as opt-in:
