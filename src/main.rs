@@ -142,6 +142,7 @@ async fn main() -> Result<()> {
             seed,
             device_id,
             require_sm52,
+            max_context_tokens,
             kv_compress_mode,
             kv_recent_window,
             kv_compress_block,
@@ -153,8 +154,52 @@ async fn main() -> Result<()> {
             prompt_format,
         } => {
             let local = model::resolve_model_arg(&model)?;
-            let gguf_bytes = fs::read(&local.path)?;
             let gguf_model = gguf::load_gguf(&local.path)?;
+            if gguf_model
+                .metadata
+                .get("general.architecture")
+                .and_then(gguf::GgufValue::as_str)
+                == Some("gemma4")
+            {
+                anyhow::ensure!(
+                    kv_compress_mode.is_none_or(|mode| mode == KvCompressModeArg::Off),
+                    "Gemma 4 uses exact attention; omit --kv-compress-mode or set it to off"
+                );
+                #[cfg(feature = "cuda")]
+                {
+                    let context = m40_llm::cuda::CudaContext::new(device_id)?;
+                    let props = context.current_device_props()?;
+                    anyhow::ensure!(
+                        !require_sm52 || (props.major, props.minor) == (5, 2),
+                        "active device is not sm_52"
+                    );
+                    warn_if_gpu_has_other_compute_processes(props.device_id);
+                    let output = m40_llm::gemma4::generate_gemma4_text(
+                        &local.path,
+                        &gguf_model,
+                        context,
+                        max_context_tokens,
+                        &GenerateOptions {
+                            prompt,
+                            max_tokens: Some(max_tokens),
+                            temperature,
+                            top_k,
+                            top_p,
+                            seed,
+                            log_prefix: "gemma4",
+                            sequence_id: 0,
+                            reset_kv_cache: true,
+                            kv_compression: KvCompressionConfig::dense_reference(),
+                            prompt_format: prompt_format.into(),
+                        },
+                    )?;
+                    print!("{output}");
+                    return Ok(());
+                }
+                #[cfg(not(feature = "cuda"))]
+                anyhow::bail!("Gemma 4 text generation requires a CUDA build");
+            }
+            let gguf_bytes = fs::read(&local.path)?;
             let mut loaded = infer::LoadedModel::from_gguf(gguf_model, gguf_bytes, device_id)?;
 
             let props = loaded.cuda.current_device_props()?;
@@ -173,9 +218,14 @@ async fn main() -> Result<()> {
             );
             warn_if_gpu_has_other_compute_processes(props.device_id);
 
+            if let Some(limit) = max_context_tokens {
+                anyhow::ensure!(limit > 0, "--max-context-tokens must be greater than zero");
+                loaded.model_config.context_length =
+                    (loaded.model_config.context_length as usize).min(limit) as u32;
+            }
             let max_len = loaded.model_config.context_length as usize;
             let kv_compression = kv_config_from_cli(CliKvOptions {
-                mode: kv_compress_mode,
+                mode: kv_compress_mode.unwrap_or(KvCompressModeArg::BlockSelectExact),
                 recent_window: kv_recent_window,
                 block_size: kv_compress_block,
                 top_blocks: kv_compress_top_blocks,
@@ -282,8 +332,16 @@ async fn main() -> Result<()> {
                     }
                 }
 
-                let gguf_bytes = fs::read(&local.path)?;
                 let gguf_model = gguf::load_gguf(&local.path)?;
+                anyhow::ensure!(
+                    gguf_model
+                        .metadata
+                        .get("general.architecture")
+                        .and_then(gguf::GgufValue::as_str)
+                        != Some("gemma4"),
+                    "Gemma 4 text models use the generate command"
+                );
+                let gguf_bytes = fs::read(&local.path)?;
                 let mut loaded = infer::LoadedModel::from_gguf(gguf_model, gguf_bytes, device_id)?; // device selection
 
                 #[cfg(feature = "cuda")]

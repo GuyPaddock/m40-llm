@@ -4695,3 +4695,5 @@ impl<T> SharedRing<T> {
         Ok(Self { ptr, len: count })
     }
 }
+#[cfg(feature = "cuda")]
+pub(crate) mod gemma4;

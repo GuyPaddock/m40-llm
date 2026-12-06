@@ -8066,3 +8066,5 @@ extern "C" void m40llm_residual_add_f32(M40llmCudaContext* ctx, const float* a, 
         delete ctx;
     }
 } // extern "C"
+
+#include "gemma4.cuh"
