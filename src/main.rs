@@ -12,6 +12,7 @@ use m40_llm::kv_compression::{KvCompressMode, KvCompressionConfig};
 #[allow(unused_imports)]
 use m40_llm::{gguf, infer, model};
 use std::fs;
+use std::path::Path;
 #[cfg(feature = "server")]
 use {
     m40_llm::{gguf, infer, model, server},
@@ -104,6 +105,103 @@ fn warn_if_gpu_has_other_compute_processes(device_id: i32) {
     }
 }
 
+struct CliModelOptions {
+    device_id: i32,
+    require_sm52: bool,
+    max_context_tokens: Option<usize>,
+}
+
+fn generate_gemma4_model(
+    path: &Path,
+    gguf_model: &gguf::GgufModel,
+    model_options: CliModelOptions,
+    kv_compress_mode: Option<KvCompressModeArg>,
+    options: GenerateOptions,
+) -> Result<String> {
+    anyhow::ensure!(
+        kv_compress_mode.is_none_or(|mode| mode == KvCompressModeArg::Off),
+        "Gemma 4 uses exact attention; omit --kv-compress-mode or set it to off"
+    );
+    #[cfg(feature = "cuda")]
+    {
+        let context = m40_llm::cuda::CudaContext::new(model_options.device_id)?;
+        let props = context.current_device_props()?;
+        anyhow::ensure!(
+            !model_options.require_sm52 || (props.major, props.minor) == (5, 2),
+            "active device is not sm_52"
+        );
+        warn_if_gpu_has_other_compute_processes(props.device_id);
+        let options = GenerateOptions {
+            log_prefix: "gemma4",
+            kv_compression: KvCompressionConfig::dense_reference(),
+            ..options
+        };
+        m40_llm::gemma4::generate_gemma4_text(
+            path,
+            gguf_model,
+            context,
+            model_options.max_context_tokens,
+            &options,
+        )
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (path, gguf_model, model_options, options);
+        anyhow::bail!("Gemma 4 text generation requires a CUDA build");
+    }
+}
+
+fn generate_standard_model(
+    path: &Path,
+    gguf_model: gguf::GgufModel,
+    model_options: CliModelOptions,
+    kv_options: CliKvOptions,
+    mut options: GenerateOptions,
+) -> Result<String> {
+    let gguf_bytes = fs::read(path)?;
+    let mut loaded =
+        infer::LoadedModel::from_gguf(gguf_model, gguf_bytes, model_options.device_id)?;
+    let props = loaded.cuda.current_device_props()?;
+    if model_options.require_sm52 && !(props.major == 5 && props.minor == 2) {
+        anyhow::bail!(
+            "require_sm52 set but active device is '{}' sm_{}{} (id {})",
+            props.name,
+            props.major,
+            props.minor,
+            props.device_id
+        );
+    }
+    eprintln!(
+        "[cuda] device: '{}' (id {}), sm_{}{}",
+        props.name, props.device_id, props.major, props.minor
+    );
+    warn_if_gpu_has_other_compute_processes(props.device_id);
+
+    if let Some(limit) = model_options.max_context_tokens {
+        anyhow::ensure!(limit > 0, "--max-context-tokens must be greater than zero");
+        loaded.model_config.context_length =
+            (loaded.model_config.context_length as usize).min(limit) as u32;
+    }
+    let max_len = loaded.model_config.context_length;
+    let kv_compression = kv_config_from_cli(kv_options);
+    kv_compression.validate().map_err(|err| {
+        anyhow::anyhow!("{err}; use --kv-compress-mode off for dense reference/compatibility mode")
+    })?;
+    let use_compressed_kv = matches!(
+        kv_compression.mode,
+        KvCompressMode::RecentOnly
+            | KvCompressMode::BlockSummary
+            | KvCompressMode::BlockSelectLossy
+    ) || kv_compression.uses_compressed_exact_old_backing();
+    if use_compressed_kv {
+        loaded.allocate_compressed_kv_cache_for_layers(max_len, &kv_compression)?;
+    } else {
+        loaded.allocate_kv_cache_for_layers(max_len)?;
+    }
+    options.kv_compression = kv_compression;
+    Ok(generate_text(&loaded, options)?.output)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -155,121 +253,52 @@ async fn main() -> Result<()> {
         } => {
             let local = model::resolve_model_arg(&model)?;
             let gguf_model = gguf::load_gguf(&local.path)?;
-            if gguf_model
+            let model_options = CliModelOptions {
+                device_id,
+                require_sm52,
+                max_context_tokens,
+            };
+            let options = GenerateOptions {
+                prompt,
+                max_tokens: Some(max_tokens),
+                temperature,
+                top_k,
+                top_p,
+                seed,
+                log_prefix: "cli",
+                prompt_format: prompt_format.into(),
+                ..GenerateOptions::default()
+            };
+            let architecture = gguf_model
                 .metadata
                 .get("general.architecture")
-                .and_then(gguf::GgufValue::as_str)
-                == Some("gemma4")
-            {
-                anyhow::ensure!(
-                    kv_compress_mode.is_none_or(|mode| mode == KvCompressModeArg::Off),
-                    "Gemma 4 uses exact attention; omit --kv-compress-mode or set it to off"
-                );
-                #[cfg(feature = "cuda")]
-                {
-                    let context = m40_llm::cuda::CudaContext::new(device_id)?;
-                    let props = context.current_device_props()?;
-                    anyhow::ensure!(
-                        !require_sm52 || (props.major, props.minor) == (5, 2),
-                        "active device is not sm_52"
-                    );
-                    warn_if_gpu_has_other_compute_processes(props.device_id);
-                    let output = m40_llm::gemma4::generate_gemma4_text(
-                        &local.path,
-                        &gguf_model,
-                        context,
-                        max_context_tokens,
-                        &GenerateOptions {
-                            prompt,
-                            max_tokens: Some(max_tokens),
-                            temperature,
-                            top_k,
-                            top_p,
-                            seed,
-                            log_prefix: "gemma4",
-                            sequence_id: 0,
-                            reset_kv_cache: true,
-                            kv_compression: KvCompressionConfig::dense_reference(),
-                            prompt_format: prompt_format.into(),
-                        },
-                    )?;
-                    print!("{output}");
-                    return Ok(());
-                }
-                #[cfg(not(feature = "cuda"))]
-                anyhow::bail!("Gemma 4 text generation requires a CUDA build");
-            }
-            let gguf_bytes = fs::read(&local.path)?;
-            let mut loaded = infer::LoadedModel::from_gguf(gguf_model, gguf_bytes, device_id)?;
-
-            let props = loaded.cuda.current_device_props()?;
-            if require_sm52 && !(props.major == 5 && props.minor == 2) {
-                anyhow::bail!(
-                    "require_sm52 set but active device is '{}' sm_{}{} (id {})",
-                    props.name,
-                    props.major,
-                    props.minor,
-                    props.device_id
-                );
-            }
-            eprintln!(
-                "[cuda] device: '{}' (id {}), sm_{}{}",
-                props.name, props.device_id, props.major, props.minor
-            );
-            warn_if_gpu_has_other_compute_processes(props.device_id);
-
-            if let Some(limit) = max_context_tokens {
-                anyhow::ensure!(limit > 0, "--max-context-tokens must be greater than zero");
-                loaded.model_config.context_length =
-                    (loaded.model_config.context_length as usize).min(limit) as u32;
-            }
-            let max_len = loaded.model_config.context_length as usize;
-            let kv_compression = kv_config_from_cli(CliKvOptions {
-                mode: kv_compress_mode.unwrap_or(KvCompressModeArg::BlockSelectExact),
-                recent_window: kv_recent_window,
-                block_size: kv_compress_block,
-                top_blocks: kv_compress_top_blocks,
-                representatives: kv_compress_representatives,
-                representative_policy: kv_compress_representative_policy,
-                exact_old_backing: kv_exact_old_backing,
-                exact_old_attention: kv_exact_old_attention,
-            });
-            kv_compression.validate().map_err(|err| {
-                anyhow::anyhow!(
-                    "{err}; use --kv-compress-mode off for dense reference/compatibility mode"
-                )
-            })?;
-            let use_compressed_kv = matches!(
-                kv_compression.mode,
-                KvCompressMode::RecentOnly
-                    | KvCompressMode::BlockSummary
-                    | KvCompressMode::BlockSelectLossy
-            ) || kv_compression.uses_compressed_exact_old_backing();
-            if use_compressed_kv {
-                loaded.allocate_compressed_kv_cache_for_layers(
-                    max_len.try_into().unwrap(),
-                    &kv_compression,
-                )?;
-            } else {
-                loaded.allocate_kv_cache_for_layers(max_len.try_into().unwrap())?;
-            }
-            let generated = generate_text(
-                &loaded,
-                GenerateOptions {
-                    prompt,
-                    max_tokens: Some(max_tokens),
-                    temperature,
-                    top_k,
-                    top_p,
-                    seed,
-                    log_prefix: "cli",
-                    sequence_id: 0,
-                    reset_kv_cache: true,
-                    kv_compression,
-                    prompt_format: prompt_format.into(),
-                },
-            )?;
-            print!("{}", generated.output);
+                .and_then(gguf::GgufValue::as_str);
+            let output = match architecture {
+                Some("gemma4") => generate_gemma4_model(
+                    &local.path,
+                    &gguf_model,
+                    model_options,
+                    kv_compress_mode,
+                    options,
+                ),
+                _ => generate_standard_model(
+                    &local.path,
+                    gguf_model,
+                    model_options,
+                    CliKvOptions {
+                        mode: kv_compress_mode.unwrap_or(KvCompressModeArg::BlockSelectExact),
+                        recent_window: kv_recent_window,
+                        block_size: kv_compress_block,
+                        top_blocks: kv_compress_top_blocks,
+                        representatives: kv_compress_representatives,
+                        representative_policy: kv_compress_representative_policy,
+                        exact_old_backing: kv_exact_old_backing,
+                        exact_old_attention: kv_exact_old_attention,
+                    },
+                    options,
+                ),
+            }?;
+            print!("{output}");
         }
         Commands::Run {
             model,
