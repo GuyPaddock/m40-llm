@@ -143,6 +143,25 @@ Host sampling supports greedy, top-k, top-p, temperature, and deterministic RNG
 paths. The normal CUDA path keeps full-layer decode on device and copies logits
 back for host sampling.
 
+### Gemma 4 12B text generation
+
+Gemma 4 12B text GGUFs in Q8_0 and UD-Q8_K_XL use the single-sequence CUDA
+`generate` command. Build with cuBLAS for batched prompt processing.
+
+```bash
+M40LLM_ENABLE_CUBLAS=1 cargo build --release --features cuda --locked
+target/release/m40-llm generate gemma-4-12b-it-Q8_0.gguf \
+  "Hello! Are you there?" --top-k 1 --max-tokens 32 --require-sm52
+```
+
+The context limit is 32,768 tokens, counting the formatted prompt and output
+budget. Use `--max-context-tokens` to lower it. Sliding-window layers retain
+1,024 tokens, while global layers use the full context. Use
+`--prompt-format raw` for a preformatted text prompt. The Gemma 4 path uses
+exact attention by default and accepts `--kv-compress-mode off`.
+
+See [M40 validation for the two Gemma 4 checkpoints](docs/gemma4_validation.md).
+
 ## Experimental Features
 
 These areas are active research and should be treated as opt-in:

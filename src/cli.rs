@@ -137,9 +137,12 @@ pub enum Commands {
         /// If set, abort if the active device is not sm_52 (Tesla M40)
         #[arg(long, default_value_t = false)]
         require_sm52: bool,
+        /// Limit prompt and output tokens to this context size.
+        #[arg(long)]
+        max_context_tokens: Option<usize>,
         /// Experimental compressed KV-cache mode; use `off` for dense reference mode
-        #[arg(long, value_enum, default_value_t = KvCompressModeArg::BlockSelectExact)]
-        kv_compress_mode: KvCompressModeArg,
+        #[arg(long, value_enum)]
+        kv_compress_mode: Option<KvCompressModeArg>,
         /// Exact recent KV tokens to preserve in compressed modes
         #[arg(long, default_value_t = 1024)]
         kv_recent_window: u32,
@@ -225,6 +228,8 @@ mod tests {
             "1",
             "--seed",
             "7",
+            "--max-context-tokens",
+            "1024",
             "--require-sm52",
         ]);
 
@@ -236,6 +241,7 @@ mod tests {
                 top_k,
                 seed,
                 require_sm52,
+                max_context_tokens,
                 kv_compress_mode,
                 kv_recent_window,
                 kv_compress_block,
@@ -253,7 +259,8 @@ mod tests {
                 assert_eq!(top_k, Some(1));
                 assert_eq!(seed, Some(7));
                 assert!(require_sm52);
-                assert_eq!(kv_compress_mode, KvCompressModeArg::BlockSelectExact);
+                assert_eq!(max_context_tokens, Some(1024));
+                assert_eq!(kv_compress_mode, None);
                 assert_eq!(kv_recent_window, 1024);
                 assert_eq!(kv_compress_block, 32);
                 assert_eq!(kv_compress_top_blocks, None);
@@ -317,7 +324,7 @@ mod tests {
                 kv_exact_old_attention,
                 ..
             } => {
-                assert_eq!(kv_compress_mode, KvCompressModeArg::BlockSelectExact);
+                assert_eq!(kv_compress_mode, Some(KvCompressModeArg::BlockSelectExact));
                 assert_eq!(kv_compress_top_blocks, Some(8));
                 assert_eq!(kv_exact_old_backing, KvExactOldBackingArg::Fp16KQ4V);
                 assert_eq!(
@@ -344,7 +351,7 @@ mod tests {
             Commands::Generate {
                 kv_compress_mode, ..
             } => {
-                assert_eq!(kv_compress_mode, KvCompressModeArg::Off);
+                assert_eq!(kv_compress_mode, Some(KvCompressModeArg::Off));
             }
             other => panic!("expected generate command, got {other:?}"),
         }
