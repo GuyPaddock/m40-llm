@@ -542,3 +542,46 @@ fn reject_rank_three_projection() -> Result<()> {
     assert!(error.to_string().contains("wq"), "{error:#}");
     Ok(())
 }
+
+/// Each projection has its own block stride, including the wider down input.
+#[test]
+fn map_q8_projections_checks_all_seven_layouts() -> Result<()> {
+    let mut model = make_model_with_layer(0, 32, 64, true)?;
+    let mut count = 0;
+    for (name, view) in &mut model.device_tensors {
+        if name.starts_with("layers.") && view.shape.len() == 2 {
+            view.dtype = GgmlDType::Q8_0;
+            view.nbytes = (view.shape[0] as usize / 32) * 34 * view.shape[1] as usize;
+            count += 1;
+        }
+    }
+    assert_eq!(count, 7);
+    let layer = model.map_standard_layer(0)?;
+    assert_eq!(layer.wq.dtype, GgmlDType::Q8_0);
+    assert_eq!(layer.w_down.nbytes, 2 * 34 * 32);
+    let name = "layers.0.feed_forward.w2.weight";
+    model.device_tensors.get_mut(name).unwrap().nbytes -= 1;
+    let err = model.map_standard_layer(0).unwrap_err();
+    assert!(err.to_string().contains("w_down"), "{err:#}");
+    let down = model.device_tensors.get_mut(name).unwrap();
+    down.nbytes += 1;
+    down.byte_offset = 1;
+    let err = model.map_standard_layer(0).unwrap_err();
+    assert!(err.to_string().contains("aligned offset"), "{err:#}");
+    Ok(())
+}
+
+/// A flat total of 1,024 elements does not make sixty-four 16-wide columns valid blocks.
+#[test]
+fn reject_incomplete_q8_projection_columns() -> Result<()> {
+    let mut model = make_model_with_layer(0, 16, 64, true)?;
+    let gate = model
+        .device_tensors
+        .get_mut("layers.0.feed_forward.w3.weight")
+        .unwrap();
+    gate.dtype = GgmlDType::Q8_0;
+    gate.nbytes = 32 * 34;
+    let err = model.map_standard_layer(0).unwrap_err();
+    assert!(err.to_string().contains("divisible by 32"), "{err:#}");
+    Ok(())
+}

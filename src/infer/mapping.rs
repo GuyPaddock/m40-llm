@@ -132,6 +132,9 @@ impl LoadedModel {
             );
         };
         let vocab_dim = if rows_are_vocab { r0 } else { r1 };
+        if tok.dtype == GgmlDType::Q8_0 {
+            tok.validate_q8_matrix("token embeddings", d_model, vocab_dim)?;
+        }
         let v_meta = self.model_config.vocab_size as usize;
         if v_meta != vocab_dim {
             anyhow::bail!(
@@ -215,7 +218,7 @@ impl LoadedModel {
         let attn_norm = self.find_tensor_any_optional(&attn_norm_names);
         let ffn_norm = self.find_tensor_any_optional(&ffn_norm_names);
 
-        // DType checks: we support FP16 or Q5_1 weights for GEMM paths
+        // Reject invalid block layouts before any layer can enqueue a projection.
         for (name, t) in [
             ("wq", &wq),
             ("wk", &wk),
@@ -228,8 +231,14 @@ impl LoadedModel {
             if t.shape.len() != 2 {
                 anyhow::bail!("{name} shape invalid: expected a matrix, got {:?}", t.shape);
             }
-            if t.dtype != GgmlDType::F16 && t.dtype != GgmlDType::Q5_1 {
-                anyhow::bail!("tensor {} expected F16 or Q5_1, got {:?}", name, t.dtype);
+            match t.dtype {
+                GgmlDType::F16 | GgmlDType::Q5_1 => {}
+                GgmlDType::Q8_0 => t.validate_q8_matrix(
+                    name,
+                    usize::try_from(t.shape[0])?,
+                    usize::try_from(t.shape[1])?,
+                )?,
+                other => anyhow::bail!("tensor {name} expected F16, Q5_1 or Q8_0, got {other:?}"),
             }
         }
         // Shape checks (row-major): X [1 x d_model] · W[K=d_model x N] => out [1 x N]

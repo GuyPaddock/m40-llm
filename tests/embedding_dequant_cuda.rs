@@ -224,3 +224,48 @@ fn q80_embedding_row_load_matches_host() -> Result<()> {
     assert_close(&actual, &expected_rows[token_id as usize]);
     Ok(())
 }
+
+#[test]
+fn mapped_q8_projection_checks_pointer_identity_before_launch() -> Result<()> {
+    use m40_llm::cuda::{CudaStream, DeviceBuffer};
+    let Some(ctx) = cuda_env::ctx_m40_or_skip() else {
+        return Ok(());
+    };
+    cuda_env::require_sm52(&ctx)?;
+    let gguf = model_with_embedding_shape(GgmlDType::Q8_0, 3, 32, vec![32, 3]);
+    let mut weights = Vec::new();
+    for scale in [0.5f32, 0.0, -1.0] {
+        weights.extend_from_slice(&f16::from_f32(scale).to_le_bytes());
+        weights.extend_from_slice(&[2; 32]);
+    }
+    let mut model = LoadedModel::from_gguf(gguf, weights, -1)?;
+    let mut alias = model.device_tensors["tok_embeddings.weight"].clone();
+    let input = DeviceBuffer::new_tagged(&model.cuda, 32 * 4, "test:input")?;
+    let output = DeviceBuffer::new_tagged(&model.cuda, 3 * 4, "test:output")?;
+    let (a, b, c) = (input.as_ptr(), alias.dptr, output.as_mut_ptr());
+    unsafe {
+        model
+            .cuda
+            .memcpy_h2d(input.as_mut_ptr(), [1.0f32; 32].as_ptr().cast(), 32 * 4)?;
+        model.matmul_f32xf16_gguf_f32(a, b, c, 1, 3, 32)?;
+        assert_eq!(read_device_f32(&model, c, 3)?, [32.0, 0.0, -64.0]);
+        let err = model
+            .matmul_f32xf16_gguf_f32_async(a, b, c, 1, 2, 32)
+            .unwrap_err();
+        assert!(err.to_string().contains("projection shape"), "{err:#}");
+        alias.dtype = GgmlDType::F16;
+        model.device_tensors.insert("bad_alias".to_owned(), alias);
+        let err = model
+            .matmul_f32xf16_gguf_f32_async(a, b, c, 1, 3, 32)
+            .unwrap_err();
+        assert!(err.to_string().contains("ambiguous"), "{err:#}");
+        model.device_tensors.remove("bad_alias");
+        model
+            .cuda
+            .memcpy_h2d(input.as_mut_ptr(), [-0.5f32; 32].as_ptr().cast(), 32 * 4)?;
+        model.matmul_f32xf16_gguf_f32_async(a, b, c, 1, 3, 32)?;
+        model.cuda.synchronize_stream(CudaStream::Prefill)?;
+        assert_eq!(read_device_f32(&model, c, 3)?, [-16.0, 0.0, 32.0]);
+    }
+    Ok(())
+}

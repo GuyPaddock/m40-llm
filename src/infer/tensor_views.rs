@@ -6,6 +6,33 @@ use std::collections::HashMap;
 #[cfg(feature = "cuda")]
 use std::ffi::c_void;
 
+impl DeviceTensorView {
+    /// GGUF stores a complete scale and 32 signed bytes for every Q8_0 block.
+    /// A ragged inner dimension cannot borrow padding from the next column.
+    pub(super) fn validate_q8_matrix(&self, name: &str, k: usize, n: usize) -> Result<()> {
+        let layout = dtype_size_bytes(GgmlDType::Q8_0).expect("Q8_0 layout");
+        anyhow::ensure!(
+            k > 0
+                && n > 0
+                && k.is_multiple_of(layout.block_elems)
+                && i32::try_from(k).is_ok()
+                && i32::try_from(n).is_ok(),
+            "{name} invalid Q8_0 dimensions K={k}, N={n}. K must be divisible by 32"
+        );
+        let row = (k / layout.block_elems)
+            .checked_mul(layout.block_bytes)
+            .context("Q8_0 column stride overflow")?;
+        let bytes = row.checked_mul(n).context("Q8_0 matrix size overflow")?;
+        anyhow::ensure!(
+            self.nbytes == bytes && self.byte_offset.is_multiple_of(2),
+            "{name} needs {bytes} Q8_0 bytes at a two-byte aligned offset, got {} at {}",
+            self.nbytes,
+            self.byte_offset
+        );
+        Ok(())
+    }
+}
+
 fn contiguous_layout(shape: &[u64]) -> Result<(Vec<usize>, usize)> {
     if shape.is_empty() {
         anyhow::bail!("tensor shape must be non-empty");

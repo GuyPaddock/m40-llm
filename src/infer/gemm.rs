@@ -195,7 +195,7 @@ impl LoadedModel {
     }
 
     /// # Safety
-    /// f32 × GGUF F16 → f32 GEMM. The weight tensor has logical shape [K,N]
+    /// f32 × GGUF F16 or mapped Q8_0 → f32. The weight has logical shape [K,N]
     /// with dimension 0 stored contiguously, as GGUF writes tensor data.
     pub unsafe fn matmul_f32xf16_gguf_f32(
         &self,
@@ -208,6 +208,11 @@ impl LoadedModel {
     ) -> Result<()> {
         #[cfg(feature = "cuda")]
         {
+            if self.is_q8_projection(d_b_f16, k, n)? {
+                return self
+                    .cuda
+                    .gemm_f32xq8_0_gguf_f32(d_a_f32, d_b_f16, d_c_f32, m, n, k);
+            }
             if materialized_weights_enabled() && cfg!(have_cublas) {
                 match self.materialized_gguf_weight(d_b_f16, n, k) {
                     Ok(d_b_f32) => {
@@ -239,7 +244,7 @@ impl LoadedModel {
     }
 
     /// # Safety
-    /// Async f32 × GGUF F16 → f32 GEMM when the materialized FP32 cuBLAS path is
+    /// Enqueues mapped Q8_0 on the prefill stream. F16 is async when cuBLAS is
     /// available. If materialization or async cuBLAS enqueue fails, falls back to
     /// the existing synchronized GGUF F16 kernel for correctness.
     pub unsafe fn matmul_f32xf16_gguf_f32_async(
@@ -253,6 +258,11 @@ impl LoadedModel {
     ) -> Result<()> {
         #[cfg(feature = "cuda")]
         {
+            if self.is_q8_projection(d_b_f16, k, n)? {
+                return self
+                    .cuda
+                    .gemm_f32xq8_0_gguf_f32_async(d_a_f32, d_b_f16, d_c_f32, m, n, k);
+            }
             if materialized_weights_enabled() && cfg!(have_cublas) {
                 match self.materialized_gguf_weight(d_b_f16, n, k) {
                     Ok(d_b_f32) => {
@@ -281,6 +291,38 @@ impl LoadedModel {
         }
         self.cuda
             .gemm_f32xf16_gguf_f32(d_a_f32, d_b_f16, d_c_f32, m, n, k)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn is_q8_projection(&self, ptr: *const c_void, k: i32, n: i32) -> Result<bool> {
+        anyhow::ensure!(!ptr.is_null(), "null projection weight");
+        let mut matches = self
+            .device_tensors
+            .iter()
+            .filter(|(_, t)| std::ptr::eq(t.dptr.cast_const(), ptr));
+        let Some((name, tensor)) = matches.next() else {
+            // Raw, caller-owned F16 buffers have no GGUF identity.
+            return Ok(false);
+        };
+        if tensor.dtype != GgmlDType::Q8_0
+            && !matches.clone().any(|(_, t)| t.dtype == GgmlDType::Q8_0)
+        {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            matches.all(|(_, other)| other.dtype == tensor.dtype
+                && other.shape == tensor.shape
+                && other.nbytes == tensor.nbytes),
+            "ambiguous Q8_0 weight alias at {name}"
+        );
+        anyhow::ensure!(
+            k > 0 && n > 0 && tensor.shape == [k as u64, n as u64],
+            "{name} Q8_0 projection shape {:?} does not match [{k}, {n}]",
+            tensor.shape
+        );
+        tensor.validate_q8_matrix(name, k as usize, n as usize)?;
+        self.tensor_device_ptr(name, tensor)?;
+        Ok(true)
     }
 
     #[cfg(feature = "cuda")]
