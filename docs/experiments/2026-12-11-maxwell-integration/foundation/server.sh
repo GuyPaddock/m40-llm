@@ -97,6 +97,7 @@ start_server() {
         env | rg '^(M40LLM_|CUDA_)' |sort
         gpu_snapshot
     } > "$out/$label.start"
+    date +%s%N > "$out/$label.launch-ns"
     "$binary" run "$model" --addr "127.0.0.1:$port" --require-sm52 "$@" > "$out/$label.log" 2>&1 &
     server_pid=$!
     echo "$server_pid" > "$out/$label.pid"
@@ -106,7 +107,7 @@ start_server() {
             gpu_snapshot > "$out/$label.ready"
             return
         fi
-        sleep 0.25
+        sleep "${health_poll_seconds:-0.25}"
     done
     echo "Health timeout for $label" >&2
     return 1
