@@ -348,6 +348,12 @@ impl LoadedModel {
             ffn_norm,
         })
     }
+    pub(crate) fn dedicated_lm_head(&self) -> Option<(&'static str, &DeviceTensorView)> {
+        ["output.weight", "lm_head.weight", "output"]
+            .into_iter()
+            .find_map(|name| self.device_tensor(name).map(|view| (name, view)))
+    }
+
     /// Map the language modeling head (output projection) tensor.
     /// Prefers a dedicated output.weight/lm_head.weight [d_model, vocab] in F16.
     /// If absent, accepts tied F16 embeddings only when they already have the
@@ -355,17 +361,7 @@ impl LoadedModel {
     /// Returns (tensor name, tensor view, d_model, vocab, tied_to_embeddings).
     pub fn map_lm_head(&self) -> Result<(String, DeviceTensorView, usize, usize, bool)> {
         use crate::gguf::GgmlDType;
-        let candidates = vec![
-            "output.weight".to_string(),
-            "lm_head.weight".to_string(),
-            "output".to_string(),
-        ];
-        if let Ok(t) = self.find_tensor_any(&candidates) {
-            let name = candidates
-                .iter()
-                .find(|candidate| self.device_tensor(candidate).is_some())
-                .context("lm_head tensor name not found after candidate match")?
-                .clone();
+        if let Some((name, t)) = self.dedicated_lm_head() {
             if t.dtype != GgmlDType::F16 {
                 anyhow::bail!("lm_head expected F16, got {:?}", t.dtype);
             }
@@ -383,7 +379,13 @@ impl LoadedModel {
                     t.shape
                 );
             }
-            return Ok((name, t.clone(), d_model, vocab, false));
+            anyhow::ensure!(
+                d_model == self.model_config.embedding_length as usize
+                    && vocab == self.model_config.vocab_size as usize,
+                "lm_head {name} shape {:?} does not match model width and vocabulary",
+                t.shape
+            );
+            return Ok((name.to_owned(), t.clone(), d_model, vocab, false));
         }
         let embedding_candidates = vec![
             "tok_embeddings.weight".to_string(),
@@ -422,8 +424,7 @@ impl LoadedModel {
             return Ok((name, t.clone(), d_model, vocab, true));
         }
         anyhow::bail!(
-            "output projection tensor not found; expected one of {} or tied F16 embeddings in [d_model, vocab] layout",
-            candidates.join(", ")
+            "output projection tensor not found; expected output.weight, lm_head.weight, output or tied F16 embeddings in [d_model, vocab] layout"
         )
     }
 

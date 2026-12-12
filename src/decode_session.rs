@@ -219,6 +219,7 @@ impl DecodeSession {
                 };
                 (Some(d_logits), d_norm_hidden)
             }
+            Err(error) if model.dedicated_lm_head().is_some() => return Err(error),
             Err(_) => (None, None),
         };
         let graph_params = if can_forward && decode_graph_enabled() {

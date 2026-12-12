@@ -116,12 +116,17 @@ impl LoadedModel {
     }
 
     /// # Safety
-    /// Compute logits from a device hidden state. Prefer GPU GEMM with lm_head when present; otherwise fallback
-    /// to host-side dot with per-row copies from tok_embeddings.
+    /// The hidden pointer must address d_model aligned f32 values on the device
+    /// in CUDA builds or in host memory in non-CUDA builds.
     pub unsafe fn logits_from_hidden(&self, d_hidden_f32: *const c_void) -> Result<Vec<f32>> {
         #[cfg(feature = "cuda")]
         let total_start = std::time::Instant::now();
-        if let Ok((name, lm, d_model, vocab, _)) = self.map_lm_head() {
+        let head = match self.map_lm_head() {
+            Ok(head) => Some(head),
+            Err(error) if self.dedicated_lm_head().is_some() => return Err(error),
+            Err(_) => None,
+        };
+        if let Some((name, lm, d_model, vocab, _)) = head {
             #[cfg(not(feature = "cuda"))]
             let _ = &name;
             #[cfg(feature = "cuda")]

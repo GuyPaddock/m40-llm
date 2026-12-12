@@ -57,3 +57,38 @@ fn e2e_decode_tokens_cpu_identity() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn invalid_dedicated_head_cannot_fall_back_to_compatible_embeddings() -> Result<()> {
+    use m40_llm::gguf::GgmlDType;
+    let cfg = tiny_gguf::TinyGgufConfig {
+        vocab: 128,
+        d_model: 32,
+        ..Default::default()
+    };
+    let (mut gguf, bytes) = tiny_gguf::make_identity_tiny_gguf(cfg.clone());
+    let embeddings = gguf
+        .tensors
+        .iter_mut()
+        .find(|t| t.name == "tok_embeddings.weight")
+        .unwrap();
+    embeddings.shape.swap(0, 1);
+    let hidden = vec![1.0f32; cfg.vocab];
+    let mut model = LoadedModel::from_gguf(gguf, bytes, -1)?;
+    let mut head = model.device_tensors.remove("output.weight").unwrap();
+    assert!(model.map_lm_head()?.4);
+    for alias in ["output.weight", "lm_head.weight", "output"] {
+        head.dtype = GgmlDType::F32;
+        model.device_tensors.insert(alias.into(), head.clone());
+        let error = unsafe { model.logits_from_hidden(hidden.as_ptr().cast()) }.unwrap_err();
+        assert!(error.to_string().contains("F32"), "{error}");
+        let mut malformed = model.device_tensors.remove(alias).unwrap();
+        malformed.dtype = GgmlDType::F16;
+        malformed.shape.swap(0, 1);
+        model.device_tensors.insert(alias.into(), malformed);
+        let error = unsafe { model.logits_from_hidden(hidden.as_ptr().cast()) }.unwrap_err();
+        assert!(error.to_string().contains("shape"), "{error}");
+        model.device_tensors.remove(alias);
+    }
+    Ok(())
+}
