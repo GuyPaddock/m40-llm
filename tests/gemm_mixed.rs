@@ -353,3 +353,126 @@ fn materialized_gguf_f32_sgemm_matches_cpu_rectangular_2x3x4() -> Result<()> {
     }
     Ok(())
 }
+
+#[path = "common/guarded_bytes.rs"]
+mod guarded_bytes;
+
+/// Compare both entry points to a CPU product of the decoded GGUF weights.
+/// Exact dyadic operands keep the result independent of reduction order.
+#[test]
+fn q8_projection_preserves_guards_and_ignores_padding() -> Result<()> {
+    use guarded_bytes::GuardedBytes;
+    use m40_llm::cuda::CudaStream;
+
+    let Some(ctx) = cuda_env::ctx_m40_or_skip() else {
+        return Ok(());
+    };
+    cuda_env::require_sm52(&ctx)?;
+    for (m, k, n) in [
+        (2usize, 35usize, 3usize),
+        (1, 2048, 5),
+        (1, 11008, 7),
+        (9, 65, 17),
+        (4, 64, 16),
+        (3, 31, 1),
+    ] {
+        let input: Vec<f32> = (0..m * k)
+            .map(|i| {
+                if m > 1 && i < k {
+                    0.0
+                } else {
+                    ((i % 11) as f32 - 5.0) * 0.125
+                }
+            })
+            .collect();
+        let mut weights = Vec::new();
+        let mut bytes = Vec::new();
+        for col in 0..n {
+            for block in 0..k.div_ceil(32) {
+                let scale = if (col + block) % 5 == 0 {
+                    0.0
+                } else {
+                    ((col + block) % 3 + 1) as f32 / 64.0
+                };
+                bytes.extend_from_slice(&half::f16::from_f32(scale).to_bits().to_le_bytes());
+                for lane in 0..32 {
+                    let p = block * 32 + lane;
+                    if p < k {
+                        let q = ((p * 19 + col * 7) % 256) as u8;
+                        bytes.push(q);
+                        weights.push((q as i8 as f32) * scale);
+                    } else {
+                        bytes.push(127);
+                    }
+                }
+            }
+        }
+        let reference = cpu_gguf_gemm_f32(&input, &weights, m, n, k);
+        let a_bytes = f32s_to_bytes(&input);
+        let a = GuardedBytes::new(&ctx, &a_bytes, 16)?;
+        let b = GuardedBytes::new(&ctx, &bytes, 18)?;
+        for asynchronous in [false, true] {
+            let c = GuardedBytes::new(&ctx, &vec![0xff; m * n * 4], 16)?;
+            unsafe {
+                if asynchronous {
+                    ctx.gemm_f32xq8_0_gguf_f32_async(
+                        a.pointer(),
+                        b.pointer(),
+                        c.pointer(),
+                        m as i32,
+                        n as i32,
+                        k as i32,
+                    )?;
+                    ctx.synchronize_stream(CudaStream::Prefill)?;
+                } else {
+                    ctx.gemm_f32xq8_0_gguf_f32(
+                        a.pointer(),
+                        b.pointer(),
+                        c.pointer(),
+                        m as i32,
+                        n as i32,
+                        k as i32,
+                    )?;
+                }
+            }
+            let actual = bytes_to_f32s(&c.read(&ctx)?);
+            assert_eq!(
+                actual, reference,
+                "m={m} n={n} k={k} asynchronous={asynchronous}"
+            );
+            assert_eq!(a.read(&ctx)?, a_bytes);
+            assert_eq!(b.read(&ctx)?, bytes);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn reject_invalid_q8_launch_before_touching_output() -> Result<()> {
+    use guarded_bytes::GuardedBytes;
+    let Some(ctx) = cuda_env::ctx_m40_or_skip() else {
+        return Ok(());
+    };
+    cuda_env::require_sm52(&ctx)?;
+    let a = GuardedBytes::new(&ctx, &[0; 128], 16)?;
+    let b = GuardedBytes::new(&ctx, &[0; 34], 16)?;
+    let c = GuardedBytes::new(&ctx, &[0xff; 4], 16)?;
+    // The ABI rejects these arguments before any device buffer is accessed.
+    unsafe {
+        let result = ctx.gemm_f32xq8_0_gguf_f32_async(
+            a.pointer(),
+            b.pointer().byte_add(1),
+            c.pointer(),
+            1,
+            1,
+            32,
+        );
+        assert!(result.unwrap_err().to_string().ends_with("-3"));
+        for (m, n, k) in [(0, 1, 32), (1, -1, 32), (1, 1, 0), (i32::MAX, 1, 32)] {
+            let result = ctx.gemm_f32xq8_0_gguf_f32(a.pointer(), b.pointer(), c.pointer(), m, n, k);
+            assert!(result.unwrap_err().to_string().ends_with("-4"));
+        }
+    }
+    assert_eq!(c.read(&ctx)?, [0xff; 4]);
+    Ok(())
+}
