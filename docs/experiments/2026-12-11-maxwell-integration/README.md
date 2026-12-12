@@ -27,6 +27,13 @@ qualified revisions without merging. Record decisions and outstanding work
 in the project diary, dependencies in the knowledge graph and results in
 drawers. Verify all three after each phase.
 
+## Foundation evidence
+
+See the [qualification report](foundation/results.md) and
+[commit ledger](ledger.md) for the measured baseline and source history.
+Keep graph execution opt-in. The correctness checks qualify graph
+arithmetic on the supported path. They establish no speed benefit.
+
 ## Frozen Phase A protocol
 
 The hypothesis is that the foundation repairs preserve ordinary inference

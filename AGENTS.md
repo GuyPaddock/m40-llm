@@ -44,6 +44,13 @@ batched decode path before touching persistent decode or large-model fused-dequa
 - Update this file (`AGENTS.md`) as you complete high-level tasks. 
 
 ## Current Progress
+- Maxwell integration Phase A qualified checked GGUF layouts, both Q8
+  history scale barriers and opt-in graph arithmetic on the M40. Run
+  graph checks with and without cuBLAS. Native F16 capture falls back
+  after a rejected synchronization. Use the shared workspace GPU lock.
+  [Results and reproduction](docs/experiments/2026-12-11-maxwell-integration/foundation/results.md)
+  include four CUDA configurations, CPU tests, real model controls and
+  separate default and dense serving comparisons.
 - Completed: warm/cold benchmark mode names, launch/sync/allocation/copy counter
   instrumentation, per-forward-operation profile counter deltas, HTTP generation
   serialization, and a shared CUDA `DecodeSession` for CLI/server decode with

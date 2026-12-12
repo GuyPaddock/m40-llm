@@ -70,3 +70,20 @@ This avoids relying on implicit defaults and reduces the chance of layout mismat
 - If the CUDA tests are skipped, verify you built with `--features=cuda` and that NVCC is available (build.rs emits `cfg(nvcc)` when detected).
 - If cuBLAS paths are not active when expected, ensure both `cublas_v2.h` and a `libcublas.so` are present and set `M40LLM_ENABLE_CUBLAS=1`.
 - For sm_52 devices like Tesla M40, you may see NVCC deprecation warnings about older architectures; these are documented as benign for this project’s purposes.
+
+## Maxwell graph attention parity
+
+The device-length GQA launcher reads the live length at replay. It
+reserves space for a maximum of 8,192 scores. Head64 and head128
+use the ordinary specialized reduction through that length. A cache
+with greater capacity also captures a guarded scalar fallback for
+longer lengths. Exactly one path writes for a valid length. Zero and
+out-of-capacity lengths leave output untouched. Other head widths use
+the generic implementation. Keep `M40LLM_DECODE_GRAPH` opt-in. A
+successful ordinary fallback does not count as graph replay.
+
+For Q8 history, threads sharing a scale must finish reading it before
+the next group replaces it. The incremental eviction test guards scale
+and payload ownership. The bulk conversion path still needs a fixture
+with both backing stores. See the [M40 validation report](experiments/2026-12-11-maxwell-integration/foundation/results.md)
+for exact coverage, backend limitations and commands.
