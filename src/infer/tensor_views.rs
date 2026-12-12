@@ -3,9 +3,10 @@ use super::DeviceTensorView;
 use crate::gguf::{GgmlDType, GgufTensor};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+#[cfg(feature = "cuda")]
 use std::ffi::c_void;
 
-fn contiguous_strides(shape: &[u64]) -> Result<Vec<usize>> {
+fn contiguous_layout(shape: &[u64]) -> Result<(Vec<usize>, usize)> {
     if shape.is_empty() {
         anyhow::bail!("tensor shape must be non-empty");
     }
@@ -23,13 +24,12 @@ fn contiguous_strides(shape: &[u64]) -> Result<Vec<usize>> {
             .context("stride overflow while building tensor view")?;
     }
     strides_rev.reverse();
-    Ok(strides_rev)
+    Ok((strides_rev, stride))
 }
 
 #[allow(clippy::collapsible_if)]
 pub(super) fn build_device_tensor_views(
     tensors: &[GgufTensor],
-    #[allow(unused_variables)] d_base: *mut c_void,
     weights_len: usize,
 ) -> Result<HashMap<String, DeviceTensorView>> {
     let mut map = HashMap::with_capacity(tensors.len());
@@ -45,27 +45,11 @@ pub(super) fn build_device_tensor_views(
             .offset
             .try_into()
             .context("tensor offset does not fit in usize")?;
-        // Alignment by dtype
-        let align = match t.dtype {
-            GgmlDType::F16 => 2usize,
-            GgmlDType::F32 => 4usize,
-            _ => 1usize,
-        };
-        if align > 1 && !offset_usize.is_multiple_of(align) {
-            anyhow::bail!(
-                "tensor '{}' offset {} misaligned for {:?} (align {})",
-                t.name,
-                offset_usize,
-                t.dtype,
-                align
-            );
-        }
         let layout = dtype_size_bytes(t.dtype)
             .with_context(|| format!("tensor '{}' unsupported dtype: {:?}", t.name, t.dtype))?;
         // Known element size: check shape product and bounds within weights_len
-        let n_elems_u64: u64 = t.shape.iter().copied().product::<u64>();
-        let n_elems: usize =
-            usize::try_from(n_elems_u64).context("tensor element count does not fit in usize")?;
+        let (strides, n_elems) = contiguous_layout(&t.shape)
+            .with_context(|| format!("tensor '{}' layout computation failed", t.name))?;
         let n_blocks = n_elems.div_ceil(layout.block_elems);
         let need = n_blocks
             .checked_mul(layout.block_bytes)
@@ -81,30 +65,20 @@ pub(super) fn build_device_tensor_views(
                 t.name, offset_usize, nbytes, weights_len
             );
         }
-        let strides = contiguous_strides(&t.shape)
-            .with_context(|| format!("tensor '{}' stride computation failed", t.name))?;
-        // Safe device pointer arithmetic
-        #[cfg(feature = "cuda")]
-        let dptr: *mut c_void = {
-            if d_base.is_null() {
-                std::ptr::null_mut()
-            } else {
-                let base = d_base as usize;
-                let addr = base
-                    .checked_add(offset_usize)
-                    .context("device pointer offset overflow")?;
-                let ptr = addr as *mut c_void;
-                if std::env::var("M40LLM_TENSOR_VIEW_LOG").ok().as_deref() == Some("1") {
-                    eprintln!(
-                        "[cuda] tensor_view: name={}, base={:?}, offset={}, ptr={:?}",
-                        t.name, d_base, offset_usize, ptr
-                    );
-                }
-                ptr
-            }
+        let align = match t.dtype {
+            GgmlDType::F16 => 2usize,
+            GgmlDType::F32 => 4usize,
+            _ => 1usize,
         };
-        #[cfg(not(feature = "cuda"))]
-        let _dptr: *mut c_void = std::ptr::null_mut();
+        if !offset_usize.is_multiple_of(align) {
+            anyhow::bail!(
+                "tensor '{}' offset {} misaligned for {:?} (align {})",
+                t.name,
+                offset_usize,
+                t.dtype,
+                align
+            );
+        }
         let view = DeviceTensorView {
             dtype: t.dtype,
             shape: t.shape.clone(),
@@ -112,17 +86,40 @@ pub(super) fn build_device_tensor_views(
             byte_offset: t.offset,
             nbytes,
             #[cfg(feature = "cuda")]
-            dptr,
+            dptr: std::ptr::null_mut(),
         };
         map.insert(t.name.clone(), view);
     }
     Ok(map)
 }
 
+/// Bind validated byte offsets only after the complete blob has been uploaded.
+#[cfg(feature = "cuda")]
+pub(super) fn bind_device_pointers(
+    views: &mut HashMap<String, DeviceTensorView>,
+    base: *mut c_void,
+) -> Result<()> {
+    let log = std::env::var("M40LLM_TENSOR_VIEW_LOG").ok().as_deref() == Some("1");
+    for (name, view) in views {
+        let offset = usize::try_from(view.byte_offset)?;
+        view.dptr = (base as usize)
+            .checked_add(offset)
+            .context("device pointer offset overflow")? as *mut c_void;
+        if log {
+            eprintln!(
+                "[cuda] tensor_view: name={name}, base={base:?}, offset={offset}, ptr={:?}",
+                view.dptr
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(test, feature = "cuda"))]
 mod cuda_tensor_view_tests {
     use super::*;
 
+    /// After upload the pointer must address the tensor within the blob.
     #[test]
     fn device_pointer_matches_base_and_offset() {
         let tensors = vec![GgufTensor {
@@ -132,11 +129,13 @@ mod cuda_tensor_view_tests {
             offset: 8,
         }];
         let base = 0x1000usize as *mut c_void;
-        let views = build_device_tensor_views(&tensors, base, 64).expect("views");
+        let mut views = build_device_tensor_views(&tensors, 64).expect("views");
+        bind_device_pointers(&mut views, base).expect("bind");
         let w = views.get("w").expect("tensor view");
         assert_eq!(w.dptr as usize, base as usize + 8);
     }
 
+    /// Validated views remain unbound without a successful upload.
     #[test]
     fn null_device_base_keeps_tensor_ptr_null() {
         let tensors = vec![GgufTensor {
@@ -145,7 +144,7 @@ mod cuda_tensor_view_tests {
             shape: vec![1, 1],
             offset: 0,
         }];
-        let views = build_device_tensor_views(&tensors, std::ptr::null_mut(), 16).expect("views");
+        let views = build_device_tensor_views(&tensors, 16).expect("views");
         let w = views.get("w").expect("tensor view");
         assert!(w.dptr.is_null());
     }
