@@ -59,6 +59,25 @@ fn e2e_decode_tokens_cpu_identity() -> Result<()> {
 }
 
 #[test]
+fn legacy_tied_logits_read_the_supplied_host_vector() -> Result<()> {
+    let cfg = tiny_gguf::TinyGgufConfig {
+        vocab: 128,
+        d_model: 32,
+        ..Default::default()
+    };
+    let (mut gguf, bytes) = tiny_gguf::make_identity_tiny_gguf(cfg.clone());
+    gguf.tensors.retain(|t| t.name != "output.weight");
+    let model = LoadedModel::from_gguf(gguf, bytes, -1)?;
+    let mut hidden = vec![0.0f32; cfg.d_model];
+    hidden[17] = -2.0;
+    hidden[23] = 3.0;
+    let logits = unsafe { model.logits_from_hidden(hidden.as_ptr().cast())? };
+    hidden.resize(cfg.vocab, 0.0);
+    assert_eq!(logits, hidden);
+    Ok(())
+}
+
+#[test]
 fn invalid_dedicated_head_cannot_fall_back_to_compatible_embeddings() -> Result<()> {
     use m40_llm::gguf::GgmlDType;
     let cfg = tiny_gguf::TinyGgufConfig {

@@ -194,20 +194,29 @@ impl LoadedModel {
             "token_embd".to_string(),
             "token_embeddings.weight".to_string(),
         ])?;
-        if tok.shape.len() != 2 {
-            anyhow::bail!("embeddings must be rank-2 [vocab, d_model]");
+        if tok.dtype != crate::gguf::GgmlDType::F16
+            || tok.shape
+                != [
+                    u64::from(self.model_config.vocab_size),
+                    u64::from(self.model_config.embedding_length),
+                ]
+        {
+            anyhow::bail!("fallback embeddings must be F16 [vocab, d_model]");
         }
         let vocab = tok.shape[0] as usize;
         let d_model = tok.shape[1] as usize;
-        let bytes_d = d_model * std::mem::size_of::<f32>();
-        // Copy hidden to host
-        let mut out_h = vec![0u8; bytes_d];
-        self.cuda
-            .memcpy_d2h(out_h.as_mut_ptr() as *mut c_void, d_hidden_f32, bytes_d)?;
-        let mut out_f = vec![0f32; d_model];
-        for (i, ch) in out_h.chunks_exact(4).enumerate() {
-            out_f[i] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
-        }
+        #[cfg(feature = "cuda")]
+        let out_f = {
+            let mut hidden = vec![0f32; d_model];
+            self.cuda.memcpy_d2h(
+                hidden.as_mut_ptr().cast(),
+                d_hidden_f32,
+                std::mem::size_of_val(hidden.as_slice()),
+            )?;
+            hidden
+        };
+        #[cfg(not(feature = "cuda"))]
+        let out_f = unsafe { std::slice::from_raw_parts(d_hidden_f32.cast::<f32>(), d_model) };
         use half::f16;
         let row_bytes = d_model * 2;
         let mut logits = vec![0f32; vocab];
