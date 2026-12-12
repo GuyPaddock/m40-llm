@@ -6,13 +6,21 @@ cohort=$1
 base_sha=$(awk 'NR==1{print $1}' "$RAW/a/control.sha256")
 candidate_sha=$(awk 'NR==1{print $1}' "$RAW/a/combined/cuda,server-1.sha256")
 tiny_hash=76bd2d476450b35a43d294470b091e21d81624a4f3d70d2542c07bd8fbefad93
+build="$RAW/a/combined"
+if [[ -n ${3:-} ]]; then
+    build=$3
+    main_bin=$candidate_bin
+    base_sha=$candidate_sha
+    candidate_bin="$build/cuda,server-1.bin"
+    candidate_sha=$(awk 'NR==1{print $1}' "$build/cuda,server-1.sha256")
+fi
 binary_args=()
 case "$cohort" in
     tiny-dense) binary_args+=(--kv-compress-mode off) ;;
     tiny-default) ;;
     *) exit 2 ;;
 esac
-start_study "$2" "$HOME/.cache/m40-llm/models/TinyLlama-1.1B-Chat-v1.0.f16.gguf" "$tiny_hash"
+start_study "$2" "$HOME/.cache/m40-llm/models/TinyLlama-1.1B-Chat-v1.0.f16.gguf" "$tiny_hash" "$build"
 admission="$workspace/main-baseline/docs/experiments/2026-11-21-main-baseline/models.jsonl.gz"
 test "$(git -C "$workspace/main-baseline" rev-parse HEAD)" = dd81f0501e099eb94fff5353ec0b62c03cb3ac9c
 test -z "$(git -C "$workspace/main-baseline" status --porcelain)"

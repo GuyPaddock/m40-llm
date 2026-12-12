@@ -48,7 +48,7 @@ stop_study() {
 start_study() {
     out=$(realpath -m "$1")
     model=$(realpath "$2")
-    local expected=$3
+    local expected=$3 build=${4:-"$RAW/a/combined"}
     mkdir "$out"
     clear_flags
     [[ -z $(git -C "$consolidation" status --porcelain) ]]
@@ -62,9 +62,10 @@ start_study() {
         git -C "$consolidation" rev-parse HEAD
         test "$(git -C "$consolidation" rev-parse HEAD)" = 412eb56f0fe2a598ef66e77d2190bc9ccf9090b4
         test "$(git -C "$RAW/control" rev-parse HEAD)" = fc67a2f705208a8e0515852b39ab11763c081657
-        git diff --exit-code "$(cat "$RAW/a/combined/revision")" HEAD -- src cuda Cargo.lock Cargo.toml build.rs
-        git diff --exit-code 155d1f9fa90d5f1c2f165889db53f39af3d97d83 HEAD -- src cuda Cargo.lock Cargo.toml build.rs
-        cat "$RAW/a/combined/revision"
+        test "$(cat "$RAW/a/combined/revision")" = 155d1f9fa90d5f1c2f165889db53f39af3d97d83
+        test ! -s "$build/status"
+        git diff --exit-code "$(cat "$build/revision")" HEAD -- src cuda Cargo.lock Cargo.toml build.rs
+        cat "$RAW/a/combined/revision" "$build/revision"
         git rev-parse HEAD; git status --short; test -z "$(git status --porcelain)"; echo "release --locked --features cuda,server cuBLAS=1"
         git -C "$RAW/control" rev-parse HEAD
         printf '%s  %s\n' "$expected" "$model" \

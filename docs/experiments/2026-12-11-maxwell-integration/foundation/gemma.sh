@@ -2,7 +2,7 @@
 # Run from the integration checkout while holding the workspace GPU lock.
 set -euo pipefail
 out=$1
-matrix="$RAW/a/combined"
+matrix=${2:-"$RAW/a/combined"}
 mkdir "$out"
 nvidia-smi --query-gpu=timestamp,uuid,memory.used,temperature.gpu,clocks.sm,utilization.gpu --format=csv --loop-ms=500 > "$out/gpu.csv" &
 monitor=$!
@@ -19,6 +19,10 @@ for arm in base 1 0; do
     if [[ $arm == base ]]; then
         export M40LLM_ENABLE_CUBLAS=1
         bin="$RAW/control/target/release/m40-llm"
+        if [[ -n ${2:-} ]]; then
+            bin="$RAW/a/combined/cuda,server-1.bin"
+            test "$(cat "$RAW/a/combined/revision")" = 155d1f9fa90d5f1c2f165889db53f39af3d97d83
+        fi
         test "$(git -C "$RAW/control" rev-parse HEAD)" = fc67a2f705208a8e0515852b39ab11763c081657
         test -z "$(git -C "$RAW/control" status --porcelain)"
     else
@@ -30,7 +34,7 @@ for arm in base 1 0; do
         {
             meta
             git -C "$RAW/control" rev-parse HEAD
-            cat "$matrix/revision"
+            cat "$RAW/a/combined/revision" "$matrix/revision"
             sha256sum "$bin"
             cuobjdump -lelf "$bin" | grep sm_52
             grep -F "$model" "$matrix/cuda,server-1.models"
