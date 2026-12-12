@@ -111,3 +111,30 @@ fn invalid_dedicated_head_cannot_fall_back_to_compatible_embeddings() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn native_embedding_orientation_uses_model_width_on_host() -> Result<()> {
+    use m40_llm::generate::{generate_text, GenerateOptions, PromptFormat};
+    use m40_llm::kv_compression::KvCompressionConfig;
+    let cfg = tiny_gguf::TinyGgufConfig {
+        vocab: 128,
+        d_model: 96,
+        ..Default::default()
+    };
+    let (gguf, bytes) = tiny_gguf::make_tied_identity_tiny_gguf(cfg);
+    let model = LoadedModel::from_gguf(gguf, bytes, -1)?;
+    let result = generate_text(
+        &model,
+        GenerateOptions {
+            prompt: "A".into(),
+            prompt_format: PromptFormat::Raw,
+            max_tokens: Some(2),
+            top_k: Some(1),
+            seed: Some(0),
+            kv_compression: KvCompressionConfig::dense_reference(),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(&result.token_ids[result.prompt_token_len..], &[65, 65]);
+    Ok(())
+}

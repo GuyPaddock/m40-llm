@@ -4,6 +4,14 @@ use crate::gguf::GgmlDType;
 use anyhow::Result;
 use std::ffi::c_void;
 
+/// Iterate one validated GGUF Q8_0 vector, preserving signed payloads.
+pub(super) fn q8_values(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
+    bytes.chunks_exact(34).flat_map(|block| {
+        let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+        block[2..].iter().map(move |&q| scale * (q as i8 as f32))
+    })
+}
+
 impl LoadedModel {
     /// Load embedding vector for a token (row from tok_embeddings F16 matrix) into a device f32 buffer.
     /// CUDA-only helper used for minimal forward smoke until a full embedding kernel exists.
@@ -78,69 +86,26 @@ impl LoadedModel {
                     }
                 }
                 GgmlDType::Q8_0 => {
-                    const Q8_0_BLOCK: usize = 32;
-                    const Q8_0_BLOCK_BYTES: usize = 34;
-                    if rows_are_vocab {
-                        // Row dequant: shape [vocab, d_model], blocks along d_model
-                        let blocks = d_model.div_ceil(Q8_0_BLOCK);
-                        let row_bytes = blocks * Q8_0_BLOCK_BYTES;
-                        let d_row =
-                            (tok.dptr as usize + (token_id as usize) * row_bytes) as *const c_void;
-                        // Pull the quantized row bytes to host
-                        let mut qrow = vec![0u8; row_bytes];
-                        self.cuda
-                            .memcpy_d2h(qrow.as_mut_ptr() as *mut c_void, d_row, row_bytes)?;
-                        // Dequantize to f32 on host
-                        let mut out = vec![0f32; d_model];
-                        for blk in 0..blocks {
-                            let base = blk * Q8_0_BLOCK_BYTES;
-                            let d_bits = u16::from_le_bytes([qrow[base], qrow[base + 1]]);
-                            let d = half::f16::from_bits(d_bits).to_f32();
-                            for idx in 0..Q8_0_BLOCK {
-                                let i = blk * Q8_0_BLOCK + idx;
-                                if i >= d_model {
-                                    break;
-                                }
-                                let q = qrow[base + 2 + idx] as i8 as f32;
-                                out[i] = d * q;
-                            }
-                        }
-                        let out_bytes = d_model * std::mem::size_of::<f32>();
-                        self.cuda.memcpy_h2d(
-                            d_out_f32,
-                            out.as_ptr() as *const c_void,
-                            out_bytes,
-                        )?;
-                    } else {
-                        // GGUF-native [d_model, vocab]: blocks are along d_model for each token.
-                        let blocks = d_model.div_ceil(Q8_0_BLOCK);
-                        let row_bytes = blocks * Q8_0_BLOCK_BYTES;
-                        let d_row =
-                            (tok.dptr as usize + (token_id as usize) * row_bytes) as *const c_void;
-                        let mut qrow = vec![0u8; row_bytes];
-                        self.cuda
-                            .memcpy_d2h(qrow.as_mut_ptr() as *mut c_void, d_row, row_bytes)?;
-                        let mut out = vec![0f32; d_model];
-                        for blk in 0..blocks {
-                            let base = blk * Q8_0_BLOCK_BYTES;
-                            let d_bits = u16::from_le_bytes([qrow[base], qrow[base + 1]]);
-                            let d = half::f16::from_bits(d_bits).to_f32();
-                            for idx in 0..Q8_0_BLOCK {
-                                let i = blk * Q8_0_BLOCK + idx;
-                                if i >= d_model {
-                                    break;
-                                }
-                                let q = qrow[base + 2 + idx] as i8 as f32;
-                                out[i] = d * q;
-                            }
-                        }
-                        let out_bytes = d_model * std::mem::size_of::<f32>();
-                        self.cuda.memcpy_h2d(
-                            d_out_f32,
-                            out.as_ptr() as *const c_void,
-                            out_bytes,
-                        )?;
-                    }
+                    let vocab = self.model_config.vocab_size as usize;
+                    anyhow::ensure!(
+                        ((r0, r1) == (vocab, d_model) || (r0, r1) == (d_model, vocab))
+                            && token_id < vocab as u64,
+                        "invalid Q8_0 embedding shape or token"
+                    );
+                    tok.validate_q8_matrix("token embeddings", d_model, vocab)?;
+                    // Both supported metadata orientations store contiguous token vectors.
+                    let stride = tok.nbytes / vocab;
+                    let base = self.tensor_device_ptr("token embeddings", tok)?;
+                    let row = base.byte_add(token_id as usize * stride);
+                    let mut bytes = vec![0u8; stride];
+                    self.cuda
+                        .memcpy_d2h(bytes.as_mut_ptr().cast(), row, stride)?;
+                    let out: Vec<f32> = q8_values(&bytes).collect();
+                    self.cuda.memcpy_h2d(
+                        d_out_f32,
+                        out.as_ptr().cast(),
+                        std::mem::size_of_val(out.as_slice()),
+                    )?;
                 }
                 GgmlDType::Q5_1 => {
                     // Q5_1 dequantization: shape [K, N], blocks along N
@@ -190,5 +155,54 @@ impl LoadedModel {
         d_out_f32: *mut c_void,
     ) -> Result<()> {
         self.load_token_embedding_to_f32(token_id, d_out_f32)
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+impl LoadedModel {
+    /// The host fallback reads one contiguous token vector in either supported
+    /// metadata orientation. The embedding width always comes from the model.
+    pub(crate) fn host_embedding(
+        &self,
+        tok: &super::DeviceTensorView,
+        token: usize,
+    ) -> Result<Vec<f32>> {
+        use crate::gguf::GgmlDType;
+        use anyhow::{ensure, Context};
+        let width = self.model_config.embedding_length as usize;
+        let vocab = self.model_config.vocab_size as usize;
+        ensure!(
+            width > 0 && token < vocab,
+            "token id {token} out of range (vocab={vocab})"
+        );
+        ensure!(
+            tok.shape == [vocab as u64, width as u64] || tok.shape == [width as u64, vocab as u64],
+            "embeddings must match model width {width} and vocabulary {vocab}"
+        );
+        let stride = match tok.dtype {
+            GgmlDType::F16 => width.checked_mul(2),
+            GgmlDType::Q8_0 => {
+                tok.validate_q8_matrix("token embeddings", width, vocab)?;
+                Some(tok.nbytes / vocab)
+            }
+            other => anyhow::bail!("unsupported embeddings dtype for host path: {other:?}"),
+        }
+        .context("embedding stride overflow")?;
+        let offset = usize::try_from(tok.byte_offset)?;
+        let start = token
+            .checked_mul(stride)
+            .context("embedding offset overflow")?;
+        let row = self
+            .host_weights
+            .get(offset..)
+            .and_then(|bytes| bytes.get(..tok.nbytes))
+            .and_then(|bytes| bytes.get(start..))
+            .and_then(|bytes| bytes.get(..stride))
+            .context("token row exceeds embedding tensor")?;
+        let half = |b: &[u8]| half::f16::from_le_bytes([b[0], b[1]]).to_f32();
+        if tok.dtype == GgmlDType::F16 {
+            return Ok(row.chunks_exact(2).map(half).collect());
+        }
+        Ok(q8_values(row).collect())
     }
 }

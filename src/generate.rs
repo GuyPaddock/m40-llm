@@ -3,8 +3,6 @@ use anyhow::{Context, Result};
 #[cfg(feature = "cuda")]
 use crate::cuda::{CudaContext, CudaStream};
 use crate::decode::StoppingCriteria;
-#[cfg(not(feature = "cuda"))]
-use crate::gguf::GgmlDType;
 use crate::infer::LoadedModel;
 #[cfg(feature = "cuda")]
 use crate::kv_compression::KvCompressMode;
@@ -759,59 +757,11 @@ pub fn generate_text(model: &LoadedModel, options: GenerateOptions) -> Result<Ge
 
                 #[cfg(not(feature = "cuda"))]
                 {
-                    use half::f16;
                     use std::ffi::c_void;
 
                     let tok_id = *ids.last().ok_or_else(|| anyhow::anyhow!("empty ids"))? as usize;
-                    let tok = embed_names
-                        .iter()
-                        .find_map(|name| model.device_tensors.get(*name))
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("missing embeddings tensor (tried common names)")
-                        })?;
-                    if tok.shape.len() != 2 {
-                        return Err(anyhow::anyhow!("embeddings must be [vocab, d_model]"));
-                    }
-                    let vocab = tok.shape[0] as usize;
-                    if tok_id >= vocab {
-                        return Err(anyhow::anyhow!(
-                            "token id {} out of range (vocab={})",
-                            tok_id,
-                            vocab
-                        ));
-                    }
-                    let d_model = tok.shape[1] as usize;
-                    let mut hidden = vec![0f32; d_model];
-                    match tok.dtype {
-                        GgmlDType::F16 => {
-                            let row_bytes = d_model * 2;
-                            let off = tok.byte_offset as usize + tok_id * row_bytes;
-                            let row = &model.host_weights[off..off + row_bytes];
-                            for i in 0..d_model {
-                                let lo = row[2 * i] as u16;
-                                let hi = row[2 * i + 1] as u16;
-                                hidden[i] = f16::from_bits(lo | (hi << 8)).to_f32();
-                            }
-                        }
-                        GgmlDType::Q8_0 => {
-                            const Q8_0_BLOCK: usize = 32;
-                            const Q8_0_BLOCK_BYTES: usize = 34;
-                            let blocks = d_model.div_ceil(Q8_0_BLOCK);
-                            let row_bytes = blocks * Q8_0_BLOCK_BYTES;
-                            let off = tok.byte_offset as usize + tok_id * row_bytes;
-                            let row = &model.host_weights[off..off + row_bytes];
-                            for (i, target) in hidden.iter_mut().enumerate() {
-                                let block = i / Q8_0_BLOCK;
-                                let idx = i % Q8_0_BLOCK;
-                                let base = block * Q8_0_BLOCK_BYTES;
-                                let d_bits = u16::from_le_bytes([row[base], row[base + 1]]);
-                                let d = f16::from_bits(d_bits).to_f32();
-                                let q = row[base + 2 + idx] as i8 as f32;
-                                *target = d * q;
-                            }
-                        }
-                        _ => anyhow::bail!("unsupported embeddings dtype for host path"),
-                    }
+                    let tok = tok_opt.context("missing token embeddings")?;
+                    let hidden = model.host_embedding(tok, tok_id)?;
                     let result =
                         unsafe { model.logits_from_hidden(hidden.as_ptr() as *const c_void) };
                     timing::timing_log!(
