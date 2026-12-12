@@ -513,3 +513,32 @@ fn kv_layer_sequence_append_uses_distinct_physical_slots() -> Result<()> {
     }
     Ok(())
 }
+
+/// Both projections consume the same hidden width before the SwiGLU product.
+#[test]
+fn reject_nonzero_gate_width_mismatch() -> Result<()> {
+    let mut model = make_model_with_layer(0, 32, 64, true)?;
+    model
+        .device_tensors
+        .get_mut("layers.0.feed_forward.w3.weight")
+        .unwrap()
+        .shape[1] = 63;
+    let error = model.map_standard_layer(0).unwrap_err();
+    assert!(error.to_string().contains("w_gate"), "{error:#}");
+    Ok(())
+}
+
+/// An extra dimension must not be silently discarded by the projection mapper.
+#[test]
+fn reject_rank_three_projection() -> Result<()> {
+    let mut model = make_model_with_layer(0, 32, 64, true)?;
+    model
+        .device_tensors
+        .get_mut("layers.0.attention.wq.weight")
+        .unwrap()
+        .shape
+        .push(2);
+    let error = model.map_standard_layer(0).unwrap_err();
+    assert!(error.to_string().contains("wq"), "{error:#}");
+    Ok(())
+}

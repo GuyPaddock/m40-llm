@@ -225,6 +225,9 @@ impl LoadedModel {
             ("w_up", &w_up),
             ("w_down", &w_down),
         ] {
+            if t.shape.len() != 2 {
+                anyhow::bail!("{name} shape invalid: expected a matrix, got {:?}", t.shape);
+            }
             if t.dtype != GgmlDType::F16 && t.dtype != GgmlDType::Q5_1 {
                 anyhow::bail!("tensor {} expected F16 or Q5_1, got {:?}", name, t.dtype);
             }
@@ -294,15 +297,14 @@ impl LoadedModel {
                 );
             }
         }
-        let k_up = *w_up.shape.first().unwrap_or(&0) as usize;
-        let h_up = *w_up.shape.get(1).unwrap_or(&0) as usize;
-        if k_up != d_model || h_up == 0 {
+        let hidden_dim = w_up.shape[1] as usize;
+        if w_gate.shape[1] != w_up.shape[1] {
             anyhow::bail!(
-                "w_up shape invalid: expected [d_model, H], got {:?}",
-                w_up.shape
+                "w_gate shape invalid: width {} differs from w_up width {}",
+                w_gate.shape[1],
+                hidden_dim
             );
         }
-        let hidden_dim = h_up;
         // Down must be [hidden_dim, d_model]
         let h_down = *w_down.shape.first().unwrap_or(&0) as usize;
         let n_down = *w_down.shape.get(1).unwrap_or(&0) as usize;
