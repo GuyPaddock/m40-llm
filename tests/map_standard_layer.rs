@@ -585,3 +585,30 @@ fn reject_incomplete_q8_projection_columns() -> Result<()> {
     assert!(err.to_string().contains("divisible by 32"), "{err:#}");
     Ok(())
 }
+
+#[test]
+fn reject_invalid_q8_heads_even_when_an_alternative_exists() -> Result<()> {
+    let mut model = make_model_with_layer(0, 32, 64, true)?;
+    let tok = model
+        .device_tensors
+        .get_mut("tok_embeddings.weight")
+        .unwrap();
+    tok.shape = vec![32, 1024];
+    tok.dtype = GgmlDType::Q8_0;
+    tok.nbytes = 34 * 1024;
+    let head = model.device_tensors.get_mut("output.weight").unwrap();
+    head.dtype = GgmlDType::Q8_0;
+    head.nbytes = 34 * 1024 - 1;
+    let err = model.map_lm_head().unwrap_err();
+    assert!(err.to_string().contains("output.weight"), "{err:#}");
+    model.device_tensors.remove("output.weight");
+    assert!(model.map_lm_head()?.4);
+    model
+        .device_tensors
+        .get_mut("tok_embeddings.weight")
+        .unwrap()
+        .byte_offset = 1;
+    let err = model.map_lm_head().unwrap_err();
+    assert!(err.to_string().contains("aligned offset"), "{err:#}");
+    Ok(())
+}
