@@ -207,7 +207,6 @@ fn forward_one_token_with_layer_smoke() -> Result<()> {
     }
     unsafe {
         lm.forward_one_token_with_layer(d_x as *const c_void, 0, 1, 1, d_out)?;
-        lm.load_token_embedding_f16_to_f32(0, d_x)?;
     }
     let bytes_after_second = m40_llm::cuda::CudaContext::total_device_bytes();
     assert_eq!(
@@ -217,9 +216,10 @@ fn forward_one_token_with_layer_smoke() -> Result<()> {
 
     // Read back and assert finiteness
     let mut out_host = vec![0u8; d_model * 4];
+    lm.cuda.synchronize_stream(CudaStream::Decode)?;
     unsafe {
         lm.cuda
-            .memcpy_d2h(out_host.as_mut_ptr() as *mut c_void, d_x, d_model * 4)?;
+            .memcpy_d2h(out_host.as_mut_ptr() as *mut c_void, d_out, d_model * 4)?;
     }
     let out_vals: Vec<f32> = out_host
         .chunks_exact(4)

@@ -203,6 +203,8 @@ fn forward_one_token_minimal_smoke() -> Result<()> {
 
     // Read back and do a minimal sanity check (finite values)
     let mut out_host = vec![0u8; (d_model * 4) as usize];
+    lm.cuda
+        .synchronize_stream(m40_llm::cuda::CudaStream::Decode)?;
     unsafe {
         lm.cuda.memcpy_d2h(
             out_host.as_mut_ptr() as *mut c_void,
