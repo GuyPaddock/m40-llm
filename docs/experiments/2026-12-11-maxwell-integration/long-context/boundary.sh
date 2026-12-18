@@ -5,6 +5,13 @@ here=$(cd "$(dirname "$0")" && pwd)
 source "$here/../foundation/device.sh"
 source "$here/../foundation/server.sh"
 root=$(realpath -m "${1:?new run directory}")
+test_name=${TEST_NAME:-benchmark_dense_head128_context_boundary}
+target=head128_boundary
+case "$test_name" in
+    benchmark_dense_head128_context_boundary|benchmark_extended_head128|extended_head128_matches_scalar_and_reference) ;;
+    test_graph_extended_attention_dispatch) target=attention_graph_dispatch ;;
+    *) exit 2 ;;
+esac
 mkdir "$root"
 test -z "$(git status --porcelain)"
 test "$(git -C "$consolidation" rev-parse HEAD)" = 412eb56f0fe2a598ef66e77d2190bc9ccf9090b4
@@ -18,18 +25,19 @@ for mode in "$@"; do
     out="$root/$mode"
     mkdir "$out"
     export CARGO_TARGET_DIR=target/$mode M40LLM_ENABLE_CUBLAS="$mode"
-    cargo test --locked --release --features cuda,server --test head128_boundary \
+    cargo test --locked --release --features cuda,server --test "$target" \
         --no-run --message-format=json > "$out/build.jsonl" 2> "$out/build.log"
-    binary=$(jq -ers '[.[] | select(.target.name=="head128_boundary" and .executable) |
+    binary=$(jq -ers --arg target "$target" '[.[] | select(.target.name==$target and .executable) |
         .executable] | if length==1 then .[0] else error("test binary") end' "$out/build.jsonl")
     test -x "$binary"
-    test "$("$binary" --list | grep -c '^benchmark_dense_head128_context_boundary: test$')" = 1
+    test "$("$binary" --list | grep -Fxc "$test_name: test")" = 1
     {
         meta
         rustc --version
-        echo "cargo test --locked --release --features cuda,server --test head128_boundary"
-        sha256sum "$binary" tests/head128_boundary.rs
+        echo "cargo test --locked --release --features cuda,server --test $target -- --ignored --exact $test_name"
+        sha256sum "$binary" "tests/$target.rs"
         cuobjdump -lelf "$binary"
+        cuobjdump --dump-resource-usage "$binary"
     } > "$out/before"
     grep -q sm_52 "$out/before"
     bash "$consolidation/docs/experiments/2026-11-21-protocol/host-load.sh" "$$" > "$out/host-load.log" &
@@ -40,7 +48,7 @@ for mode in "$@"; do
     monitor_pids+=("$!")
     date +%s%N > "$out/cli-test.start-ns"
     /usr/bin/time -v -o "$out/time" timeout -k 30 900 "$binary" --ignored --exact \
-        benchmark_dense_head128_context_boundary --test-threads=1 --nocapture > "$out/log" 2>&1
+        "$test_name" --test-threads=1 --nocapture > "$out/log" 2>&1
     date +%s%N > "$out/cli-test.end-ns"
     stop_study
     monitor_pids=()
@@ -48,8 +56,12 @@ for mode in "$@"; do
     # A standalone test has a CLI window and no server PID files.
     bash -O nullglob "$here/../foundation/gpu-owners.sh" "$out" > "$out/owners.tsv"
     grep 'test result: ok. 1 passed' "$out/log"
+    [[ "$test_name" == benchmark_* ]] || continue
+    lengths='[8192,8193]'
+    if [[ "$test_name" == benchmark_extended_head128 ]]; then lengths='[8193,8193]'; fi
     grep '^{' "$out/log" | jq -cs 'map(select(.kind=="boundary_trial")) |
-        group_by(.cache_length) | map({length:.[0].cache_length,ms:map(.cuda_event_ms)})' |
+        group_by(.arm) | map({length:.[0].cache_length,ms:map(.cuda_event_ms)})' |
         tee "$out/events.json"
-    jq -e 'map(.length)==[8192,8193] and ((map(.ms|length)|unique) as $n | $n==[5] or $n==[10])' "$out/events.json"
+    jq -e --argjson lengths "$lengths" 'map(.length)==$lengths and
+        ((map(.ms|length)|unique) as $n | $n==[5] or $n==[10])' "$out/events.json"
 done

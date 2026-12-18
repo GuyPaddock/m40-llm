@@ -177,17 +177,25 @@ fn check_close(actual: &[f32], expected: &[f32], label: &str) -> (f32, f64) {
 #[test]
 #[ignore = "isolated release M40 boundary diagnostic"]
 fn benchmark_dense_head128_context_boundary() -> Result<()> {
+    measure([8192, 8193], ["0", "0"])
+}
+
+#[test]
+#[ignore = "isolated release M40 matched scalar and extended comparison"]
+fn benchmark_extended_head128() -> Result<()> {
+    measure([8193, 8193], ["0", "1"])
+}
+
+fn measure(lengths: [usize; 2], policies: [&str; 2]) -> Result<()> {
     let _lock = cuda_test_scope::lock_cuda();
     ensure!(
         !cfg!(debug_assertions),
         "use --release for attention timing"
     );
-    let _backend = EnvRestore::set("M40LLM_LONG_CONTEXT_ATTENTION", "0");
     let _logs = EnvRestore::set("M40LLM_ATTN_LOG", "1");
     let initial_bytes = CudaContext::total_device_bytes();
     let fixture = Fixture::new(8445)?;
     let query = fixture.upload_query(8192, 1.0)?;
-    let lengths = [8192usize, 8193];
     let references = lengths.map(|length| fixture.cpu_attention(0, length, &query));
     let enqueue = |length| unsafe {
         fixture.kv.attention_last_token_f32_gqa_async(
@@ -201,29 +209,34 @@ fn benchmark_dense_head128_context_boundary() -> Result<()> {
     };
     eprintln!(
         "{}",
-        serde_json::json!({"kind":"boundary_manifest","lengths":lengths,
+        serde_json::json!({"kind":"boundary_manifest","lengths":lengths,"policies":policies,
             "capacity":8448,"q_heads":Q_HEADS,"kv_heads":KV_HEADS,"head_dim":DIM,
             "fp16_cache_bytes":fixture.kv.actual_bytes(),
-            "timing":"one ordinary dense attention call per warmed sample"})
+            "timing":"one dense attention call per warmed sample"})
     );
     let mut warmed = Vec::new();
-    for (length, reference) in lengths.into_iter().zip(&references) {
+    for (index, (length, reference)) in lengths.into_iter().zip(&references).enumerate() {
+        let _policy = EnvRestore::set("M40LLM_LONG_CONTEXT_ATTENTION", policies[index]);
         enqueue(length)?;
         fixture.ctx.synchronize_stream(CudaStream::Decode)?;
         let actual = fixture.read(&fixture.output)?;
         let (max_error, mean_error) = check_close(&actual, reference, "boundary warmup");
         eprintln!(
             "{}",
-            serde_json::json!({"kind":"boundary_warmup","cache_length":length,
+            serde_json::json!({"kind":"boundary_warmup","arm":index,"cache_length":length,
                 "max_abs_error":max_error,"mean_abs_error":mean_error})
         );
         warmed.push(actual.into_iter().map(f32::to_bits).collect::<Vec<_>>());
+    }
+    if lengths[0] == lengths[1] {
+        ensure!(warmed[0] == warmed[1], "extended warmup changed FP32 bits");
     }
     let mut spans = [[0_f32; 5]; 2];
     for pair in 0..10 {
         let order = if pair % 2 == 0 { [0, 1] } else { [1, 0] };
         for index in order {
             let length = lengths[index];
+            let _policy = EnvRestore::set("M40LLM_LONG_CONTEXT_ATTENTION", policies[index]);
             let start = fixture.ctx.create_event()?;
             let stop = fixture.ctx.create_event()?;
             let wall = Instant::now();
@@ -254,7 +267,7 @@ fn benchmark_dense_head128_context_boundary() -> Result<()> {
                 check_close(&actual, &references[index], "dense boundary");
             eprintln!(
                 "{}",
-                serde_json::json!({"kind":"boundary_trial","pair":pair,"cache_length":length,
+                serde_json::json!({"kind":"boundary_trial","pair":pair,"arm":index,"cache_length":length,
                     "submit_us":submit_us,"cuda_event_ms":event_ms,"host_wall_ms":wall_ms,
                     "checked_output_values":actual.len(),"max_abs_error":max_error,
                     "mean_abs_error":mean_error})
@@ -277,5 +290,54 @@ fn benchmark_dense_head128_context_boundary() -> Result<()> {
         CudaContext::total_device_bytes() == initial_bytes,
         "device bytes did not release"
     );
+    Ok(())
+}
+
+#[test]
+#[ignore = "serial M40 FP64 and exact ordinary comparison"]
+fn extended_head128_matches_scalar_and_reference() -> Result<()> {
+    let _lock = cuda_test_scope::lock_cuda();
+    let initial_bytes = CudaContext::total_device_bytes();
+    let fixture = Fixture::new(8449)?;
+    for length in [8191, 8192, 8193, 8197, 8448, 8449] {
+        let query = fixture.upload_query(length, 2.0)?;
+        let reference = fixture.cpu_attention(2, length, &query);
+        let run = |policy| -> Result<Vec<u32>> {
+            let _policy = EnvRestore::set("M40LLM_LONG_CONTEXT_ATTENTION", policy);
+            let sentinel = vec![f32::NAN; query.len()];
+            // Poison the full result between calls to detect a skipped dispatch.
+            unsafe {
+                fixture.ctx.memcpy_h2d(
+                    fixture.output.as_mut_ptr(),
+                    sentinel.as_ptr().cast(),
+                    fixture.output.bytes(),
+                )?;
+                fixture.kv.attention_last_token_f32_gqa_async(
+                    &fixture.ctx,
+                    2,
+                    fixture.q.as_ptr(),
+                    Q_HEADS,
+                    length as u32,
+                    fixture.output.as_mut_ptr(),
+                )?;
+            }
+            fixture.ctx.synchronize_stream(CudaStream::Decode)?;
+            let actual = fixture.read(&fixture.output)?;
+            let (max_error, mean_error) = check_close(&actual, &reference, "head128");
+            eprintln!(
+                "{}",
+                serde_json::json!({"kind":"reference","length":length,
+                "policy":policy,"max_abs_error":max_error,"mean_abs_error":mean_error})
+            );
+            Ok(actual.into_iter().map(f32::to_bits).collect())
+        };
+        let ordinary = run("0")?;
+        let candidate = run("1")?;
+        for (index, (&a, &b)) in ordinary.iter().zip(&candidate).enumerate() {
+            assert_eq!(a, b, "length={length} index={index}");
+        }
+    }
+    drop(fixture);
+    assert_eq!(CudaContext::total_device_bytes(), initial_bytes);
     Ok(())
 }

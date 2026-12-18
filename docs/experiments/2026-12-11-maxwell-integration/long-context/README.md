@@ -157,3 +157,23 @@ without a model, sampling or a tokenizer. Slot zero supplies the
 timed input. A distinct third slot and a NaN tail guard against
 unintended reads. The test checks all 2,048 outputs on every trial
 against the FP64 reference and the exact warmed bits for that length.
+
+## Opt-in experiment
+
+Only `M40LLM_LONG_CONTEXT_ATTENTION=1` enables the new kernel.
+Ordinary calls read the setting when eligible. Graph replay uses the
+setting at capture. Release any captured graph before changing policy.
+Use the same environment as for the initial diagnostic and run serially.
+
+```bash
+runner=docs/experiments/2026-12-11-maxwell-integration/long-context/boundary.sh
+TEST_NAME=extended_head128_matches_scalar_and_reference bash "$runner" "$RAW/c/reference-01"
+TEST_NAME=test_graph_extended_attention_dispatch bash "$runner" "$RAW/c/graph-01"
+TEST_NAME=benchmark_extended_head128 bash "$runner" "$RAW/c/paired-01"
+```
+
+The last command keeps the query, physical cache, capacity and length
+fixed at both settings. Each sample must match its own warmed bits and
+both warmups must match each other. The first two commands are separate
+correctness checks. Stop on any error. A trailing `0` or `1` selects
+just the corresponding cuBLAS build.

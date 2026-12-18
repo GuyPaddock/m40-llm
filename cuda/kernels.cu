@@ -1451,6 +1451,78 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
     }
 
 
+    static constexpr uint32_t long_head128_limit = 8448u;
+
+    static __host__ __device__ constexpr bool use_long_head128_length(
+        uint32_t length, uint32_t capacity) {
+        return length > 8192u && length <= long_head128_limit && length <= capacity;
+    }
+
+    // Replay tests alone cannot detect two kernels writing identical bits.
+    static_assert(!use_long_head128_length(8192, 8449) &&
+                   use_long_head128_length(8193, 8193) &&
+                  !use_long_head128_length(8194, 8193) &&
+                   use_long_head128_length(8448, 8449) &&
+                  !use_long_head128_length(8449, 8449), "long attention range");
+
+    // One block per query head. Parallelize independent dots, keeping the
+    // scalar fallback's dimension order and both position sums intact.
+    __global__ void attention_last_token_gqa_long_head128_kernel(
+        const __half* __restrict__ K, const __half* __restrict__ V,
+        uint32_t max_seq_len, uint32_t q_heads, uint32_t kv_heads,
+        uint32_t head_dim, uint32_t seq_id, const float* __restrict__ Q,
+        uint32_t seq_len, float* __restrict__ Out,
+        const uint32_t* __restrict__ seq_len_dev) {
+        if (seq_len_dev) seq_len = *seq_len_dev;
+        if (!use_long_head128_length(seq_len, max_seq_len)) return;
+
+        __shared__ float scores[long_head128_limit];
+        __shared__ float maximum;
+        __shared__ float denominator;
+        const uint32_t head = blockIdx.x;
+        const uint32_t lane = threadIdx.x;
+        const uint32_t kv_head = head / (q_heads / kv_heads);
+        const size_t stride = (size_t)kv_heads * head_dim;
+        const size_t base = (size_t)seq_id * max_seq_len * stride + (size_t)kv_head * head_dim;
+        const float* q = Q + (size_t)head * head_dim;
+        const float inv_sqrt = 1.0f / sqrtf((float)head_dim);
+        for (uint32_t t = lane; t < seq_len; t += blockDim.x) {
+            const __half* k = K + base + t * stride;
+            float dot = 0.0f;
+            for (uint32_t d = 0; d < head_dim; ++d) {
+                dot += q[d] * __half2float(k[d]);
+            }
+            // Store unscaled dots to allow the same scale/subtract FMA.
+            scores[t] = dot;
+        }
+        __syncthreads();
+        if (lane == 0) {
+            float best = -1e30f;
+            for (uint32_t t = 0; t < seq_len; ++t) {
+                const float score = scores[t] * inv_sqrt;
+                if (score > best) best = score;
+            }
+            maximum = best;
+        }
+        __syncthreads();
+        for (uint32_t t = lane; t < seq_len; t += blockDim.x) {
+            scores[t] = expf(scores[t] * inv_sqrt - maximum);
+        }
+        __syncthreads();
+        if (lane == 0) {
+            float sum = 0.0f;
+            for (uint32_t t = 0; t < seq_len; ++t) sum += scores[t];
+            denominator = sum > 0.0f ? sum : 1.0f;
+        }
+        __syncthreads();
+        float acc = 0.0f;
+        for (uint32_t t = 0; t < seq_len; ++t) {
+            const float p = scores[t] / denominator;
+            acc += p * __half2float(V[base + t * stride + lane]);
+        }
+        Out[(size_t)head * head_dim + lane] = acc;
+    }
+
     __global__ void attention_last_token_gqa_head64_kernel(
         const __half* __restrict__ K,
         const __half* __restrict__ V,
@@ -3869,6 +3941,11 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
 
         const bool use_head64 = kv->head_dim == 64 && seq_len <= 8192;
         const bool use_head128 = kv->head_dim == 128 && seq_len <= 8192;
+        const bool long_range = kv->head_dim == 128 && !kv->compressed &&
+            (seq_len_dev ? kv->max_seq_len > 8192u :
+             use_long_head128_length(seq_len, kv->max_seq_len));
+        const char* policy = long_range ? getenv("M40LLM_LONG_CONTEXT_ATTENTION") : nullptr;
+        const bool extended = policy && strcmp(policy, "1") == 0;
         if (use_head64 || use_head128) {
             const char* cache_experiment = getenv("M40LLM_CACHE_EXPERIMENT");
             const bool use_ldg_kv = cache_experiment && strcmp(cache_experiment, "ldg_kv") == 0;
@@ -3916,7 +3993,20 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
                     reinterpret_cast<float*>(out_dev_f32), seq_len_dev
                 );
             }
-        } else {
+            if (cudaGetLastError() != cudaSuccess) return -4;
+        }
+        // Graphs capture each reachable range once. Only the node whose
+        // guard accepts the live device length writes the output.
+        if (extended) {
+            attention_last_token_gqa_long_head128_kernel<<<q_heads, 128, 0, ctx->decode_stream>>>(
+                kv->d_k, kv->d_v, kv->max_seq_len, q_heads, kv->num_heads,
+                kv->head_dim, seq_id, static_cast<const float*>(q_dev_f32),
+                seq_len, static_cast<float*>(out_dev_f32), seq_len_dev);
+            if (cudaGetLastError() != cudaSuccess) return -4;
+        }
+        const uint32_t scalar_min = extended ? long_head128_limit + 1u :
+            (use_head64 || use_head128 ? 8193u : 1u);
+        if ((seq_len_dev ? kv->max_seq_len : seq_len) >= scalar_min) {
             static int logged_fallback = 0;
             const char* log_env = getenv("M40LLM_ATTN_LOG");
             if (!logged_fallback && log_env && strcmp(log_env, "1") == 0) {
@@ -3930,19 +4020,8 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
                 reinterpret_cast<const __half*>(kv->d_v),
                 kv->max_seq_len, q_heads, kv->num_heads, kv->head_dim, seq_id,
                 reinterpret_cast<const float*>(q_dev_f32), seq_len,
-                reinterpret_cast<float*>(out_dev_f32), seq_len_dev, 1u
+                reinterpret_cast<float*>(out_dev_f32), seq_len_dev, scalar_min
             );
-        }
-        cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess) return -4;
-        // A captured graph has fixed launch resources. For a cache larger than
-        // 8192, the specialized node skips long lengths and this scalar node
-        // skips short lengths. Exactly one writes output on each replay.
-        if (seq_len_dev && (use_head64 || use_head128) && kv->max_seq_len > 8192u) {
-            attention_last_token_gqa_kernel<<<q_heads, 1, 0, ctx->decode_stream>>>(
-                kv->d_k, kv->d_v, kv->max_seq_len, q_heads, kv->num_heads,
-                kv->head_dim, seq_id, static_cast<const float*>(q_dev_f32),
-                seq_len, static_cast<float*>(out_dev_f32), seq_len_dev, 8193u);
             if (cudaGetLastError() != cudaSuccess) return -4;
         }
         return 0;
