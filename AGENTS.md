@@ -44,6 +44,13 @@ batched decode path before touching persistent decode or large-model fused-dequa
 - Update this file (`AGENTS.md`) as you complete high-level tasks. 
 
 ## Current Progress
+- Maxwell integration Phase B has native Q8_0 projection and head support.
+  The Qwen2.5-3B canary passed on the M40 in both cache modes with and
+  without cuBLAS. Serving qualification remains open. Follow the
+  [native protocol](docs/experiments/2026-12-11-maxwell-integration/native/README.md).
+  Keep the historical no-BOS inputs separate from normal raw requests.
+  Preserve the whole-block FP32 accumulation order described in the
+  [forward notes](docs/minimal_forward.md) when evaluating prepared Q8.
 - Maxwell integration Phase A qualified checked GGUF layouts, both Q8
   history scale barriers and opt-in graph arithmetic on the M40. Run
   graph checks with and without cuBLAS. Native F16 capture falls back

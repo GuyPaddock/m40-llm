@@ -1,8 +1,8 @@
 # Minimal Forward Path
 
-Status: full-layer CUDA decode is functional for TinyLlama on Tesla M40. This
-document is kept as a compact orientation note for the current one-token forward
-path and its guardrails.
+Full-layer CUDA decode on Tesla M40 covers TinyLlama F16 and the
+Qwen2.5-3B Q8_0 checkpoint in the [native admission protocol](experiments/2026-12-11-maxwell-integration/native/README.md).
+This note describes the standard one-token forward path.
 
 ## What Runs On Device
 
@@ -13,13 +13,41 @@ path and its guardrails.
 - Last-token attention against the KV cache.
 - Reusable CUDA forward workspace for per-layer scratch and full-layer ping-pong buffers.
 
+## Native Q8_0 projections
+
+The loader checks tensor extents before upload. The standard layer mapper
+accepts Q8_0 matrices in GGUF order `[K, N]`, with K the input width.
+Each output column occupies `(K / 32) * 34` bytes. Each block contains
+one FP16 scale and 32 signed bytes. K must be divisible by 32 and the
+offset must be two-byte aligned. A partial final block in a raw CUDA
+fixture does not make a ragged GGUF projection valid.
+
+Both projection wrappers in `src/infer/gemm.rs` validate mapped Q8_0
+weights before considering F16 materialization. They reject conflicting
+aliases and mismatched dimensions. CUDA dequantizes into the FP32
+accumulation. For one input row, each thread processes whole Q8 blocks
+before a shared-memory reduction. The launch uses 128 threads through
+128 blocks per column and 256 above that. Multirow kernels accumulate
+in a different order. Establish exact row parity separately before
+using them for speculative verification.
+
+`LoadedModel::map_lm_head` checks `output.weight`, `lm_head.weight` and
+`output` in that order. A present but invalid dedicated head produces
+an error. In its absence the device projection can use tied F16 or Q8_0
+embeddings in `[d_model, vocab]` order. A successful embedding row
+lookup alone does not establish that the layout can serve as a head.
+For the native Q8 path the prefill stream waits for decode to finish
+producing the hidden vector. The host reads full FP32 logits after
+prefill synchronization.
+
 ## Current Limits
 
 - Batch size is still effectively one request for the optimized decode path.
 - GGUF F16 projection weights use the dedicated GGUF-layout CUDA GEMM kernel; set
   `M40LLM_GEMM_LOG=1` to print backend selection.
-- GQA last-token attention uses an optimized CUDA path for `head_dim=64`; set
-  `M40LLM_ATTN_LOG=1` to print backend selection.
+- Dense GQA last-token attention specializes head dimensions 64 and 128
+  through 8,192 active positions. Longer sequences use the scalar
+  fallback. Set `M40LLM_ATTN_LOG=1` to print backend selection.
 - `M40LLM_TIMING_LOG=1` prints per-layer decode timings for profiling. Recent
   TinyLlama profiles show projection and norm calls dominate short-context decode.
 
@@ -27,6 +55,11 @@ path and its guardrails.
 
 - `tests/forward_parity_toy.rs` validates toy forward parity against a CPU reference.
 - `tests/forward_with_layer_smoke.rs` checks CUDA forward execution and workspace reuse.
+- `tests/q8_output.rs` covers dedicated and tied output projections.
+- `tests/q8_generation_canary.rs` checks the Qwen checkpoint with dense
+  and default KV. It runs only when explicitly selected with the model.
+- `tests/cuda_weight_lifetime.rs` checks final-owner allocation accounting.
+  The tracked byte count excludes separately managed KV and driver memory.
 - `tests/attention_parity_cuda_grid.rs` protects last-token attention and GQA behavior.
 - `tests/server_smoke.rs` exercises the full-layer `/generate` server path.
 - `m40-llm generate ... --require-sm52` exercises the shared non-streaming decode path from the CLI.

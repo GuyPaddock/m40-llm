@@ -1,15 +1,15 @@
 # m40-llm
 
-Tesla M40-optimized Rust + CUDA LLM runtime/server. The project targets
-Maxwell `sm_52` directly: GGUF models, FP16 storage, FP32 compute, CUDA/cuBLAS
-hot paths, and an optional HTTP `/generate` server.
+M40-LLM is a Rust and CUDA inference engine for the Tesla M40
+(Maxwell `sm_52`). It runs GGUF models with FP16 and Q8_0 weights,
+FP32 computation, optional cuBLAS and an optional HTTP `/generate` server.
 
 ## What It Is
 
 - Single-GPU runtime focused on NVIDIA Tesla M40.
 - GGUF model loading with CUDA forward/decode paths.
 - C FFI symbols under the `m40llm_*` prefix.
-- FP16 weights/KV storage with FP32 compute on Maxwell.
+- Native F16 and Q8_0 projections with FP32 accumulation on Maxwell.
 - CLI generation and optional HTTP server.
 - Experimental long-context KV compression and batching work. The current
   preferred experimental KV path is direct FP16-K/q4-V exact-old retrieval with
@@ -142,6 +142,21 @@ interpreting compressed-KV rows.
 Host sampling supports greedy, top-k, top-p, temperature, and deterministic RNG
 paths. The normal CUDA path keeps full-layer decode on device and copies logits
 back for host sampling.
+
+### Qwen2.5-3B Q8_0
+
+The standard CUDA path reads Q8_0 projection weights directly from their
+GGUF blocks. Tensor metadata selects this path automatically. It works
+with cuBLAS enabled or disabled and needs no prepared copy of the weights.
+The KV format is a separate choice. Use `--kv-compress-mode off` for dense
+FP16 KV. The default for this model remains block selection.
+
+The [native Q8 protocol](docs/experiments/2026-12-11-maxwell-integration/native/README.md)
+identifies the exact checkpoint and generation settings. The
+[M40 canary](tests/q8_generation_canary.rs) checks all 36 layers, the
+tied vocabulary projection and repeatable greedy output in both cache
+modes. Its short arithmetic prompt cannot establish long-context answer
+quality or serving throughput.
 
 ### Gemma 4 12B text generation
 
