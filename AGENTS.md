@@ -46,8 +46,10 @@ batched decode path before touching persistent decode or large-model fused-dequa
 ## Current Progress
 - Maxwell integration Phase B has native Q8_0 projection and head support.
   The Qwen2.5-3B canary passed on the M40 in both cache modes with and
-  without cuBLAS. Serving qualification remains open. Follow the
-  [native protocol](docs/experiments/2026-12-11-maxwell-integration/native/README.md).
+  without cuBLAS. The short serving comparison preserved the 512
+  greedy IDs across cache modes. Dense gained 4.71% in confirmation
+  and used 281 MiB more peak process memory. Keep the defaults.
+  See [results and replay](docs/experiments/2026-12-11-maxwell-integration/native/results.md).
   Keep the historical no-BOS inputs separate from normal raw requests.
   Preserve the whole-block FP32 accumulation order described in the
   [forward notes](docs/minimal_forward.md) when evaluating prepared Q8.

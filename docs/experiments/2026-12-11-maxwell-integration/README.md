@@ -34,6 +34,15 @@ See the [qualification report](foundation/results.md) and
 Keep graph execution opt-in. The correctness checks qualify graph
 arithmetic on the supported path. They establish no speed benefit.
 
+## Native Q8 evidence
+
+The [Phase B results](native/results.md) qualify Qwen2.5-3B Q8_0
+model support on the specified checkpoint. They include the dense
+rerun, the separate 20-pair Qwen confirmation, a [main regression
+audit](native/negative-controls.md) and an offline replay. Preserve
+the existing KV defaults. Use the native branch as the control for
+the bounded head128 attention study.
+
 ## Frozen Phase A protocol
 
 The hypothesis is that the foundation repairs preserve ordinary inference
