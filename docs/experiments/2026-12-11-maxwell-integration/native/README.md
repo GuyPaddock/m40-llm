@@ -99,3 +99,15 @@ CLI wall time includes tracing in the native short diagnostic.
 Streaming timing measures a separate warmed companion. Only buffered
 timing uses the paired screen. Compare each measured response against
 the matching diagnostic before using the serving replay.
+
+The Qwen run writes `owners.tsv` after stopping the monitors. Reconstruct
+it from the original host timezone with the command below. The same
+reader covers TinyLlama. Server attribution uses the launch PID. CLI
+attribution infers one sampled PID per timed process window. A missing
+owner, simultaneous samples, or an unknown process outside a CLI window
+invalidates the report. Sampling at 250 ms can miss short overlaps and
+transient peaks. Keep the shared lock through teardown.
+
+```bash
+TZ=America/New_York bash "$d/foundation/gpu-owners.sh" "$RAW/b/short-01"
+```

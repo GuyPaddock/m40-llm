@@ -2,32 +2,14 @@
 # Replay companion streams and CLI measurements using the original paired estimator.
 set -euo pipefail
 stats=$(realpath "${2:?path to research_http_pairs}")
+here=$(cd "$(dirname "$0")" && pwd)
 cd "${1:?completed serving cohort}"
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 cmp ids-0.json ids-1.json
 for id in 0 1; do cmp "ids-$id.json" "cli-ids-$id.json"; done
 test -s replay.json
-# Identify the server PIDs from launch records. Attribute other owners only
-# when a single process was sampled inside a recorded CLI invocation.
-for f in cli-*.start-ns; do
-    end=${f%.start-ns}.end-ns
-    date -d "@$(sed 's/.........$/.&/' "$f")" '+%Y/%m/%d %H:%M:%S.%3N'
-    date -d "@$(sed 's/.........$/.&/' "$end")" '+%Y/%m/%d %H:%M:%S.%3N'
-done > "$scratch/windows"
-awk -F', ' 'FILENAME==ARGV[1]{if(FNR%2) start[++n]=$0;else end[n]=$0;next}
-FILENAME==ARGV[2]{server[$1]=1;next}
-FNR>1{
-    if (seen[$1]++ || $3 !~ /^[0-9]+ MiB$/) exit 1
-    if ($2 in server) {found[$2]=1;next}
-    for(i=1;i<=n;i++) if(start[i]<=$1 && $1<=end[i]){
-        if(i in cli && $2!=cli[i])exit 1
-        cli[i]=$2;next
-    }
-    print "unattributed GPU owner", $0 > "/dev/stderr";exit 1
-}
-END{if(length(cli)!=n || length(server)!=length(found))exit 1}' \
-    "$scratch/windows" <(cat *.pid) processes.csv
+bash "$here/gpu-owners.sh" . > "$scratch/owners.tsv"
 while read -r label; do
     cmp cli-0.stdout "cli-$label.stdout"
     jq -ce --arg label "$label" --rawfile ref cli-0.stdout \

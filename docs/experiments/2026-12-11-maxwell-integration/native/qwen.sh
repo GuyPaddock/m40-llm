@@ -46,8 +46,10 @@ for arm in 0 1; do
     gpu_snapshot > "$out/cli-$arm.before"
     printf '%q ' "$binary" generate "$model" "$prompt" --prompt-format raw --max-tokens "$maximum" --top-k 1 --seed 0 --require-sm52 "${binary_args[@]}" > "$out/cli-$arm.command"
     env | grep -E '^(M40LLM_|CUDA_)' | sort > "$out/cli-$arm.env"
+    date +%s%N > "$out/cli-$arm.start-ns"
     /usr/bin/time -f 'wall_s=%e user_s=%U sys_s=%S peak_rss_kib=%M' -o "$out/cli-$arm.time" \
         "$binary" generate "$model" "$prompt" --prompt-format raw --max-tokens "$maximum" --top-k 1 --seed 0 --require-sm52 "${binary_args[@]}" > "$out/cli-$arm.stdout" 2> "$out/cli-$arm.stderr"
+    date +%s%N > "$out/cli-$arm.end-ns"
     gpu_snapshot > "$out/cli-$arm.after"
     start_server "$binary" "trace-$arm" "${binary_args[@]}"
     call_clients "calibrate-$arm" 0 "$out/request.json"
@@ -107,5 +109,9 @@ if [[ "$signature_equal" == true ]]; then
 else
     jq -n '{equivalent_work:false,reason:"different greedy IDs; independent arm measurements only"}' > "$out/screen.json"
 fi
+check_gpu_owners
+stop_study
+trap - EXIT
+bash "$here/../foundation/gpu-owners.sh" "$out" > "$out/owners.tsv"
 gpu_snapshot > "$out/complete.txt"
 bash "$serving_study/replay.sh" "$out" > "$out/replay.json"
