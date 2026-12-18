@@ -177,3 +177,54 @@ fixed at both settings. Each sample must match its own warmed bits and
 both warmups must match each other. The first two commands are separate
 correctness checks. Stop on any error. A trailing `0` or `1` selects
 just the corresponding cuBLAS build.
+
+## Historical model requests
+
+Use the native cuBLAS build for model economics after both operator
+builds pass. Run with the frozen November reader built in its pinned
+checkout. Each invocation below requires a fresh destination.
+
+```bash
+runner=docs/experiments/2026-12-11-maxwell-integration/long-context/qwen.sh
+bash "$runner" "$RAW/c/short-01" short
+bash "$runner" "$RAW/c/medium-01" medium
+bash "$runner" "$RAW/c/long-01" long
+```
+
+Each arm loads the same model, checks the input manifest SHA-256 and
+warms eight positions at its own capacity. Reset all positions. Time
+historical prompt encoding without automatic BOS, exact ID comparison,
+session setup, dense sequential forward, top-k one sampling, session
+teardown and text decoding. The engine computes a full row of logits
+per processed position. Request one new position at a time to record
+progress and enforce a monotonic deadline. Log prompt checkpoints at
+multiples of 256 and through the transition. Retain output arrivals
+and IDs. The instrumented request includes finite checks, retaining
+sampled rows and a transition copy. Report model load, final state
+readback, hashing and model teardown outside request timing. This is
+an engine test and does not measure the HTTP or CLI endpoint.
+
+At 3,600 seconds, censor the observation. Allow one in-flight step
+to drain. If necessary, continue the already computed prefix only for
+the separate correctness check through position 8,193. Log work beyond
+the deadline separately. A process timeout of 7,200 seconds protects
+against hangs including diagnostic readback. It never extends the
+request deadline. Finish both arms of the first long pair in case of
+censoring, then stop that series without calculating a paired gain.
+A candidate that misses the request deadline fails the completion
+gate even if its transition check passes.
+
+Use SHA-256 over all little-endian FP32 logits for requested output
+rows and all valid FP16 KV in position, layer, key then value order.
+Check per-layer lengths before readback. For the transition, independently
+hash the 8,193rd row and first 8,193 positions of KV, and compare the
+greedy token. When both requests finish, require equal IDs, decoded
+bytes, complete logit and KV hashes and stop behavior. Short and
+medium are feature-off compatibility controls because neither reaches
+the new path. Keep the ordinary public tokenizer behavior intact.
+
+The November paired reader takes a field named `http_seconds`. For
+these records it contains in-process request seconds. Use the reader's
+ratio of median rates, resampling complete pairs. The operator replay
+in `operator.sh` uses one call per CUDA event interval with this same
+reader. Report operator results in calls per second or milliseconds.

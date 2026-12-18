@@ -7,9 +7,24 @@ source "$here/../foundation/server.sh"
 root=$(realpath -m "${1:?new run directory}")
 test_name=${TEST_NAME:-benchmark_dense_head128_context_boundary}
 target=head128_boundary
+deadline=900
 case "$test_name" in
     benchmark_dense_head128_context_boundary|benchmark_extended_head128|extended_head128_matches_scalar_and_reference) ;;
     test_graph_extended_attention_dispatch) target=attention_graph_dispatch ;;
+    qwen_dense_request)
+        target=qwen_long_context
+        # Leave time outside the request deadline to drain work, collect
+        # the transition diagnostic and hash all valid state.
+        deadline=7200
+        policy=${M40LLM_LONG_CONTEXT_ATTENTION:?}
+        workload=${M40LLM_RESEARCH_CASE:?}
+        clear_flags
+        export M40LLM_LONG_CONTEXT_ATTENTION="$policy" M40LLM_RESEARCH_CASE="$workload"
+        export M40LLM_FORCE_M40=1 M40LLM_Q8_PROMPT_MANIFEST="$manifest"
+        model_hash=4420ccb0f1d9e12811d04ae2a28ec881469305f813c62d86c10e595ef8e0111d
+        manifest_hash=a3d3b51c9ce58eb893a74d0efece48f49a112e0a290ce457ddbcdf00530288c1
+        export M40LLM_Q8_GENERATION_MODEL="$HOME/.ollama/models/blobs/sha256-$model_hash"
+        ;;
     *) exit 2 ;;
 esac
 mkdir "$root"
@@ -34,6 +49,13 @@ for mode in "$@"; do
     {
         meta
         rustc --version
+        if [[ "$target" == qwen_long_context ]]; then
+            sha256sum "$M40LLM_Q8_GENERATION_MODEL" "$manifest" > "$out/inputs.sha256"
+            cat "$out/inputs.sha256"
+            grep -q "^$model_hash " "$out/inputs.sha256"
+            grep -q "^$manifest_hash " "$out/inputs.sha256"
+            jq -ce --arg case "$workload" '.cases[]|select(.name==$case)' "$manifest" > "$out/case.json"
+        fi
         echo "cargo test --locked --release --features cuda,server --test $target -- --ignored --exact $test_name"
         sha256sum "$binary" "tests/$target.rs"
         cuobjdump -lelf "$binary"
@@ -47,7 +69,7 @@ for mode in "$@"; do
     nvidia-smi -i "$gpu" --query-compute-apps=timestamp,pid,used_gpu_memory --format=csv --loop-ms=250 > "$out/processes.csv" &
     monitor_pids+=("$!")
     date +%s%N > "$out/cli-test.start-ns"
-    /usr/bin/time -v -o "$out/time" timeout -k 30 900 "$binary" --ignored --exact \
+    /usr/bin/time -v -o "$out/time" timeout -k 30 "$deadline" "$binary" --ignored --exact \
         "$test_name" --test-threads=1 --nocapture > "$out/log" 2>&1
     date +%s%N > "$out/cli-test.end-ns"
     stop_study
