@@ -11,7 +11,10 @@ test "$(git -C "$consolidation" rev-parse HEAD)" = 412eb56f0fe2a598ef66e77d2190b
 test -z "$(git -C "$consolidation" status --porcelain)"
 export RUSTFLAGS=-Dwarnings CARGO_BUILD_JOBS=12
 trap stop_study EXIT
-for mode in 1 0; do
+shift
+if (( $# == 0 )); then set -- 1 0; fi
+for mode in "$@"; do
+    [[ "$mode" == 1 || "$mode" == 0 ]]
     out="$root/$mode"
     mkdir "$out"
     export CARGO_TARGET_DIR=target/$mode M40LLM_ENABLE_CUBLAS="$mode"
@@ -42,7 +45,8 @@ for mode in 1 0; do
     stop_study
     monitor_pids=()
     snap > "$out/after"
-    bash "$here/../foundation/gpu-owners.sh" "$out" > "$out/owners.tsv"
+    # A standalone test has a CLI window and no server PID files.
+    bash -O nullglob "$here/../foundation/gpu-owners.sh" "$out" > "$out/owners.tsv"
     grep 'test result: ok. 1 passed' "$out/log"
     grep '^{' "$out/log" | jq -cs 'map(select(.kind=="boundary_trial")) |
         group_by(.cache_length) | map({length:.[0].cache_length,ms:map(.cuda_event_ms)})' |
