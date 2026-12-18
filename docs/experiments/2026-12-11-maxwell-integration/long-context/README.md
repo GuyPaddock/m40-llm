@@ -228,3 +228,24 @@ these records it contains in-process request seconds. Use the reader's
 ratio of median rates, resampling complete pairs. The operator replay
 in `operator.sh` uses one call per CUDA event interval with this same
 reader. Report operator results in calls per second or milliseconds.
+
+## Untimed long-output reference
+
+The first timed control hit the deadline before generation, leaving
+full-output equality undecided. Run one separate scalar oracle with
+the same input and ordinary device dispatch. Keep the original
+censoring and exclude the oracle from all paired estimates. Its
+18-hour process watchdog accommodates the observed scalar cost at
+every long position. Stop on any mismatch, device or allocation
+failure. Record the result as inconclusive if interrupted.
+
+```bash
+bash docs/experiments/2026-12-11-maxwell-integration/long-context/oracle.sh "$RAW/c" "$RAW/c/oracle-01"
+```
+
+The reference generates independently. Check every output ID, decoded
+bytes, SHA-256 over all 128 complete logit rows and SHA-256 over
+8,324 valid positions across 36 layers. Also check the transition
+independently of the final state. This can establish parity for the
+single request even when the one-hour control fails. It cannot
+establish the general five-pair performance gate.

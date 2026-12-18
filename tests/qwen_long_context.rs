@@ -104,9 +104,24 @@ fn check_logits(row: &[f32], vocab: usize) -> Result<()> {
 #[test]
 #[ignore = "isolated historical Qwen dense request on the M40"]
 fn qwen_dense_request() -> Result<()> {
+    run_request(false)
+}
+
+/// Independent, untimed correctness oracle. Never include its elapsed time
+/// in paired results or reinterpret the censored control as a completion.
+#[test]
+#[ignore = "full scalar Qwen long reference, approximately fourteen hours on M40"]
+fn qwen_scalar_oracle() -> Result<()> {
+    run_request(true)
+}
+
+fn run_request(oracle: bool) -> Result<()> {
     ensure!(!cfg!(debug_assertions));
     let case_name = std::env::var("M40LLM_RESEARCH_CASE")?;
     let policy = std::env::var("M40LLM_LONG_CONTEXT_ATTENTION")?;
+    if oracle {
+        ensure!(case_name == "long" && policy == "0");
+    }
     ensure!(matches!(policy.as_str(), "0" | "1"));
     let checkpoint = std::path::PathBuf::from(std::env::var("M40LLM_Q8_GENERATION_MODEL")?);
     let manifest: Value =
@@ -180,7 +195,7 @@ fn qwen_dense_request() -> Result<()> {
         let end = start.elapsed().as_secs_f64();
         check_logits(&row, vocab)?;
         processed = length;
-        if end <= 3600.0 {
+        if oracle || end <= 3600.0 {
             last_in_time = length;
             last_end = end;
         } else if !expired {
@@ -217,7 +232,7 @@ fn qwen_dense_request() -> Result<()> {
             }
             let next = sampler.sample(&trace[step])? as u32;
             let end = start.elapsed().as_secs_f64();
-            if end > 3600.0 {
+            if !oracle && end > 3600.0 {
                 expired = true;
                 break;
             }
@@ -225,6 +240,12 @@ fn qwen_dense_request() -> Result<()> {
             last_in_time = processed;
             ids.push(next);
             arrivals.push(end);
+            if oracle {
+                eprintln!(
+                    "{}",
+                    json!({"kind":"oracle_progress","step":step,"id":next})
+                );
+            }
             if stops.contains(&next) {
                 break;
             }
@@ -234,7 +255,7 @@ fn qwen_dense_request() -> Result<()> {
     drop(decode);
     let text = decode_generated_text(&tokenizer, &ids, expected.len())?;
     let elapsed = start.elapsed().as_secs_f64();
-    expired |= elapsed > 3600.0;
+    expired |= !oracle && elapsed > 3600.0;
     let generated = &ids[expected.len()..];
     if !expired {
         ensure!(generated.len() == budget || generated.last().is_some_and(|id| stops.contains(id)));
@@ -243,7 +264,7 @@ fn qwen_dense_request() -> Result<()> {
     }
     eprintln!(
         "{}",
-        json!({"kind":"outcome","case":case_name,"policy":policy,"deadline_exceeded":expired,
+        json!({"kind":"outcome","case":case_name,"policy":policy,"oracle":oracle,"deadline_exceeded":expired,
         "last_in_time":last_in_time,"last_end":last_end,"elapsed_with_drain_s":elapsed,"processed":processed,
         "ids":generated,"text":text,"arrivals_s":arrivals,"tracked":CudaContext::total_device_bytes()})
     );

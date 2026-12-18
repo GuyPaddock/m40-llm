@@ -11,11 +11,12 @@ deadline=900
 case "$test_name" in
     benchmark_dense_head128_context_boundary|benchmark_extended_head128|extended_head128_matches_scalar_and_reference) ;;
     test_graph_extended_attention_dispatch) target=attention_graph_dispatch ;;
-    qwen_dense_request)
+    qwen_dense_request|qwen_scalar_oracle)
         target=qwen_long_context
         # Leave time outside the request deadline to drain work, collect
         # the transition diagnostic and hash all valid state.
         deadline=7200
+        if [[ "$test_name" == qwen_scalar_oracle ]]; then deadline=64800; fi
         policy=${M40LLM_LONG_CONTEXT_ATTENTION:?}
         workload=${M40LLM_RESEARCH_CASE:?}
         clear_flags
