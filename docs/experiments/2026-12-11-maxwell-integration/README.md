@@ -135,3 +135,11 @@ The test runner invokes each Cargo-listed test executable with
 replays the original November checks from the pinned checkout. Compare
 the resulting `replay.json` files with each cohort's `timings.jsonl`,
 `processes.csv`, CLI logs, streaming records and host timeline.
+
+## Long-context evidence
+
+[Phase C](long-context/results.md) passed exact opt-in completion on
+the historical dense Qwen workload. Both research and cumulative
+requests completed within one hour with little margin. The timed
+control was censored and general performance remains inconclusive.
+The flag is off by default.

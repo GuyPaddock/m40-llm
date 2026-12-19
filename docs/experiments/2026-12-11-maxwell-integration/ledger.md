@@ -30,3 +30,8 @@ at 412eb56f0fe2a598ef66e77d2190bc9ccf9090b4.
 | 3595748693ef93d48492db7c43d72aa038021678 | Native qualification protocol. Reuse November serving and measurement code at 412eb56f0fe2a598ef66e77d2190bc9ccf9090b4 and the prompt records from dd81f0501e099eb94fff5353ec0b62c03cb3ac9c. |
 | 6d8f55204a6f84073a2799d9a77ec91ed33c6032 | Extend the GPU process attribution from 3cdfd19b7c09a3d65f0f9d092221614806fe3a72 to individual serving invocations. Add timestamps outside Qwen CLI timing. The original native build remains at 3595748693ef93d48492db7c43d72aa038021678. |
 | a15884ab8845b5da7e69a5562f983d34e2c5b5bc | Document Q8_0 tensor and head admission, native FP32 reduction, KV independence and limits of the canary in README.md, docs/minimal_forward.md and AGENTS.md. |
+| 7cc4647876f223da184801e37c09bdd69ed128e6 | Verified Phase B publication. C research and qualification began here. |
+| 72a0b9939af7300a9a4a4d40e470dc84b10474eb | Opt-in long attention and regressions from 1788e72d806e97d602f7f34419997c583278e77b and 6f316696c7fa750086b935ab91486d541c61ee67. |
+| b71ab2de7ec793354904edda8d6619a79791dbee | Reuse the complete historical Qwen state test from 91dc51c0778642f7cc5bcf43dc6df7c43839242c. Keep the scalar oracle d3e99694eb9f97d92abaab703d3143435e57d260 on the research branch. |
+| 2d3c5a6abf66327513a15ee3c291547c5d577599 | Accept explicit predecessor and candidate binaries at a fixed KV policy for cumulative serving tests. |
+| 8cd79fd6b2ca3be308963f97b687e94f2f4541fd | Require full short-state digests across the release matrix. Recheck behavior against 3595748693ef93d48492db7c43d72aa038021678. |

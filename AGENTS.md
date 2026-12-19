@@ -44,6 +44,11 @@ batched decode path before touching persistent decode or large-model fused-dequa
 - Update this file (`AGENTS.md`) as you complete high-level tasks. 
 
 ## Current Progress
+- Phase C qualified M40LLM_LONG_CONTEXT_ATTENTION=1 for dense head128
+  last-token attention at 8,193 through 8,448 positions. Both complete
+  traces matched the independent scalar oracle. Keep the default off
+  and retain the ordinary timeout as censored. See the
+  [cumulative checks](docs/experiments/2026-12-11-maxwell-integration/long-context/results.md).
 - Maxwell integration Phase B has native Q8_0 projection and head support.
   The Qwen2.5-3B canary passed on the M40 in both cache modes with and
   without cuBLAS. The short serving comparison preserved the 512
