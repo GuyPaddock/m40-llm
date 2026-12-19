@@ -206,6 +206,17 @@ mod ffi {
             N: i32,
             K: i32,
         ) -> i32;
+        pub fn m40llm_q8_split_row(
+            ctx: *mut M40llmCudaContext,
+            x: *const c_void,
+            scales: *const c_void,
+            codes: *const c_void,
+            y: *mut c_void,
+            n: i32,
+            k: i32,
+            sync: i32,
+            group: i32,
+        ) -> i32;
         pub fn m40llm_gemm_f32xq8_0_gguf_f32(
             ctx: *mut M40llmCudaContext,
             d_A_f32: *const c_void,
@@ -1878,6 +1889,55 @@ impl CudaContext {
             let _ = (d_a_f32, d_b_f16, d_c_f32, m, n, k);
             Ok(())
         }
+    }
+
+    /// # Safety
+    /// The input and output are disjoint allocations of k and n floats
+    /// respectively, live through completion on the prefill stream.
+    #[cfg(feature = "cuda")]
+    pub(crate) unsafe fn q8_split_row(
+        &self,
+        x: *const c_void,
+        scales: &DeviceBuffer,
+        codes: &DeviceBuffer,
+        y: *mut c_void,
+        n: i32,
+        k: i32,
+        sync: bool,
+        group: i32,
+    ) -> Result<()> {
+        anyhow::ensure!(n > 0 && k > 0 && k % 32 == 0, "invalid split Q8 dimensions");
+        let blocks = (n as usize)
+            .checked_mul(k as usize / 32)
+            .ok_or_else(|| anyhow!("split Q8 extent overflow"))?;
+        anyhow::ensure!(
+            scales.belongs_to(self)
+                && codes.belongs_to(self)
+                && Some(scales.bytes()) == blocks.checked_mul(2)
+                && Some(codes.bytes()) == blocks.checked_mul(32),
+            "split Q8 plane mismatch"
+        );
+        let _g = self.inner.lock.lock().unwrap();
+        let rc = ffi::m40llm_q8_split_row(
+            self.inner.raw.as_ptr(),
+            x,
+            scales.as_ptr(),
+            codes.as_ptr(),
+            y,
+            n,
+            k,
+            sync.into(),
+            group,
+        );
+        if rc != 0 {
+            anyhow::bail!("m40llm_q8_split_row failed: {rc}");
+        }
+        if sync {
+            record_sync_kernel("q8_split_row");
+        } else {
+            record_async_kernel("q8_split_row");
+        }
+        Ok(())
     }
 
     /// # Safety

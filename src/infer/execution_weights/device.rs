@@ -114,3 +114,27 @@ mod tests {
         Ok(())
     }
 }
+
+impl DeviceQ8ExecutionWeight {
+    /// # Safety
+    /// Both pointers must refer to disjoint FP32 buffers on ctx with
+    /// lengths given by this matrix. Keep them alive through prefill sync.
+    pub(in crate::infer) unsafe fn project(
+        &self,
+        ctx: &CudaContext,
+        x: *const std::ffi::c_void,
+        y: *mut std::ffi::c_void,
+        sync: bool,
+    ) -> Result<()> {
+        ctx.q8_split_row(
+            x,
+            &self.scales,
+            &self.values,
+            y,
+            self.source.output as i32,
+            self.source.input as i32,
+            sync,
+            32,
+        )
+    }
+}
