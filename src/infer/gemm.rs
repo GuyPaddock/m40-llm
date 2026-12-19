@@ -209,6 +209,11 @@ impl LoadedModel {
         #[cfg(feature = "cuda")]
         {
             if self.is_q8_projection(d_b_f16, k, n)? {
+                if m == 1 {
+                    if let Some(weight) = self.q8_execution.lookup(self, d_b_f16, k, n)? {
+                        return weight.project(&self.cuda, d_a_f32, d_c_f32, true);
+                    }
+                }
                 return self
                     .cuda
                     .gemm_f32xq8_0_gguf_f32(d_a_f32, d_b_f16, d_c_f32, m, n, k);
@@ -259,6 +264,11 @@ impl LoadedModel {
         #[cfg(feature = "cuda")]
         {
             if self.is_q8_projection(d_b_f16, k, n)? {
+                if m == 1 {
+                    if let Some(weight) = self.q8_execution.lookup(self, d_b_f16, k, n)? {
+                        return weight.project(&self.cuda, d_a_f32, d_c_f32, false);
+                    }
+                }
                 return self
                     .cuda
                     .gemm_f32xq8_0_gguf_f32_async(d_a_f32, d_b_f16, d_c_f32, m, n, k);

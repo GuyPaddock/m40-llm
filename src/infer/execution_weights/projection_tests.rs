@@ -111,3 +111,95 @@ fn split_row_matches_native_and_detects_changed_greedy_order() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the pinned Qwen Q8_0 checkpoint and isolated M40"]
+fn dispatch_uses_only_selected_single_rows() -> Result<()> {
+    use crate::infer::LoadedModel;
+    use crate::profile;
+    let path = std::path::PathBuf::from(
+        std::env::var_os("M40LLM_Q8_GENERATION_MODEL").context("set Qwen GGUF")?,
+    );
+    let mut model = LoadedModel::load_with_preparation(
+        crate::gguf::load_gguf(&path)?,
+        std::fs::read(&path)?,
+        -1,
+        Some(Preparation {
+            down: true,
+            vocabulary: true,
+            budget: 1138 << 20,
+        }),
+    )?;
+    let layer = model.map_standard_layer(0)?;
+    let head = model.map_lm_head()?.1;
+    for (view, selected) in [(&layer.w_down, true), (&head, true), (&layer.w_up, false)] {
+        let k = view.shape[0] as usize;
+        let n = view.shape[1] as usize;
+        let ctx = &model.cuda;
+        let values: Vec<f32> = (0..4 * k)
+            .map(|i| ((i * 43 % 351) as f32 - 175.0) / 133.0)
+            .collect();
+        let input = upload(ctx, &values)?;
+        let output = DeviceBuffer::new_tagged(ctx, 4 * n * 4, "q8_full_output")?;
+        let a = input.as_ptr();
+        let b = view.dptr;
+        let y = output.as_mut_ptr();
+        for rows in [1usize, 2, 4] {
+            let read = || -> Result<Vec<u32>> {
+                let mut bits = vec![0u32; rows * n];
+                unsafe {
+                    ctx.memcpy_d2h(bits.as_mut_ptr().cast(), y, bits.len() * 4)?;
+                }
+                assert!(bits.iter().all(|&v| f32::from_bits(v).is_finite()));
+                Ok(bits)
+            };
+            let (m, n, k) = (rows as i32, n as i32, k as i32);
+            // All allocations cover the maximum four rows. Poison outputs
+            // between launches so a missing write cannot reuse the reference.
+            unsafe {
+                ctx.gemm_f32xq8_0_gguf_f32(a, b, y, m, n, k)?;
+            }
+            let expected = read()?;
+            let poison = vec![f32::NAN; expected.len()];
+            for sync in [true, false] {
+                unsafe {
+                    ctx.memcpy_h2d(y, poison.as_ptr().cast(), poison.len() * 4)?;
+                    profile::reset();
+                    if sync {
+                        model.matmul_f32xf16_gguf_f32(a, b, y, m, n, k)?;
+                    } else {
+                        model.matmul_f32xf16_gguf_f32_async(a, b, y, m, n, k)?;
+                        ctx.synchronize_stream(CudaStream::Prefill)?;
+                    }
+                }
+                let ops = profile::snapshot().by_op;
+                let split = selected && rows == 1;
+                assert_eq!(
+                    ops.get("q8_split_row").map_or(0, |op| op.launches),
+                    u64::from(split)
+                );
+                assert_eq!(
+                    ops.get("gemm_f32xq8_0_gguf_f32")
+                        .map_or(0, |op| op.launches),
+                    u64::from(!split)
+                );
+                let actual = read()?;
+                assert_eq!(
+                    actual.iter().zip(&expected).position(|(a, b)| a != b),
+                    None,
+                    "rows={rows} n={n} sync={sync}"
+                );
+            }
+        }
+    }
+    let name = "blk.0.ffn_down.weight";
+    let view = model.device_tensors.get_mut(name).unwrap();
+    view.strides[0] += 1;
+    let ptr = view.dptr;
+    let err = model
+        .q8_execution
+        .lookup(&model, ptr, 11008, 2048)
+        .unwrap_err();
+    assert!(err.to_string().contains("stale prepared Q8 identity"));
+    Ok(())
+}
