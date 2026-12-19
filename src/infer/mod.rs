@@ -2,6 +2,7 @@
 
 mod batch;
 mod embeddings;
+mod execution_weights;
 mod forward;
 mod gemm;
 mod kv;
