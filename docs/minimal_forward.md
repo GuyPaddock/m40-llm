@@ -13,6 +13,23 @@ This note describes the standard one-token forward path.
 - Last-token attention against the KV cache.
 - Reusable CUDA forward workspace for per-layer scratch and full-layer ping-pong buffers.
 
+## Dense head128 attention
+
+Only the literal value `M40LLM_LONG_CONTEXT_ATTENTION=1` enables
+the shared dot products for last-token dense GQA at width 128.
+Lengths through 8,192 keep the original reduction. The new kernel
+uses one 128-thread block per query head and preserves the scalar
+dot, denominator and value accumulation order. Above 8,448 the
+generic scalar fallback still applies. No additional global
+workspace is allocated. Other head widths, compressed history and
+packed multi-request attention keep their existing behavior.
+
+Set the flag before capture. Graphs retain their captured policy
+and guard each node using the live device length, including invalid
+lengths. The flag does not enable graph execution. The long-context
+test concerns one resident Qwen model and an explicit historical
+sequence. It does not promise a deadline for CLI or HTTP requests.
+
 ## Native Q8_0 projections
 
 The loader checks tensor extents before upload. The standard layer mapper

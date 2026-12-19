@@ -63,17 +63,31 @@ impl FloatBuffer {
 }
 
 fn compare_dispatch(capacity: u32, lengths: &[u32]) -> Result<()> {
+    compare_policies(
+        capacity,
+        lengths,
+        false,
+        &[
+            (64, "native", "off"),
+            (64, "native", "ldg_kv"),
+            (128, "native", "off"),
+            (7, "native", "off"),
+        ],
+    )
+}
+
+fn compare_policies(
+    capacity: u32,
+    lengths: &[u32],
+    extended: bool,
+    cases: &[(u32, &str, &str)],
+) -> Result<()> {
     let _lock = cuda_test_scope::lock_cuda();
     let ctx = CudaContext::new_m40()?;
     let initial = CudaContext::total_device_bytes();
     let mut differences = 0;
     let mut comparisons = 0;
-    for (head_dim, kernel, cache) in [
-        (64, "native", "off"),
-        (64, "native", "ldg_kv"),
-        (128, "native", "off"),
-        (7, "native", "off"),
-    ] {
+    for &(head_dim, kernel, cache) in cases {
         let _cache = EnvRestore::set("M40LLM_CACHE_EXPERIMENT", cache);
         let kv = KVCache::new_with_context(&ctx, capacity, 3, KV_HEADS, head_dim)?;
         let token_width = (KV_HEADS * head_dim) as usize;
@@ -129,7 +143,15 @@ fn compare_dispatch(capacity: u32, lengths: &[u32]) -> Result<()> {
                 cancelled.err().unwrap().to_string(),
                 "intentional cancellation"
             );
-            let graph = ctx.capture_graph(CudaStream::Decode, enqueue)?;
+            let graph = {
+                let _policy = EnvRestore::set(
+                    "M40LLM_LONG_CONTEXT_ATTENTION",
+                    if extended { "1" } else { "0" },
+                );
+                ctx.capture_graph(CudaStream::Decode, enqueue)?
+            };
+            // Replay the policy captured above against the unmodified arithmetic.
+            let _ordinary = EnvRestore::set("M40LLM_LONG_CONTEXT_ATTENTION", "0");
             for &length in lengths.iter().chain([0, capacity + 1].iter()) {
                 let q: Vec<f32> = (0..query_width)
                     .map(|i| {
@@ -162,6 +184,11 @@ fn compare_dispatch(capacity: u32, lengths: &[u32]) -> Result<()> {
                 ctx.synchronize_stream(CudaStream::Decode)?;
                 let expected = reference.read(&ctx)?;
                 let actual = candidate.read(&ctx)?;
+                if length > 0 && length <= capacity {
+                    assert!(expected[4..query_width + 4].iter().all(|x| x.abs() < 2.0));
+                } else {
+                    assert!(actual.iter().all(|&x| x == GUARD));
+                }
                 assert_eq!(&actual[..4], &[GUARD; 4]);
                 assert_eq!(&actual[query_width + 4..], &[GUARD; 4]);
                 assert_eq!(query.read(&ctx)?, q, "query mutated");
@@ -251,4 +278,27 @@ fn test_graph_attention_short_dispatch() -> Result<()> {
 #[ignore = "serial M40 graph dispatch boundary qualification"]
 fn test_graph_attention_dispatch_boundary() -> Result<()> {
     compare_dispatch(8193, &[3, 8191, 8192, 8193, 33])
+}
+
+#[test]
+#[ignore = "serial M40 graph replay across both long attention boundaries"]
+fn test_graph_extended_attention_dispatch() -> Result<()> {
+    compare_policies(
+        8449,
+        &[8191, 8192, 8193, 8197, 8448, 8449, 8448, 8192, 3],
+        true,
+        &[(128, "extended", "off")],
+    )?;
+    // No scalar node for an enabled head128 cache ending inside the range.
+    // Other dimensions must still fall back at 8193.
+    compare_policies(
+        8193,
+        &[8192, 8193, 1],
+        true,
+        &[
+            (128, "extended", "off"),
+            (64, "native", "off"),
+            (7, "native", "off"),
+        ],
+    )
 }

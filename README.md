@@ -158,6 +158,13 @@ tied vocabulary projection and repeatable greedy output in both cache
 modes. Its short arithmetic prompt cannot establish long-context answer
 quality or serving throughput.
 
+For dense FP16 KV, `M40LLM_LONG_CONTEXT_ATTENTION=1` opts into an
+exact head128 kernel from 8,193 through 8,448 positions. The flag
+defaults to off. It does not change the cache format, context limit
+or earlier prefill work. Use it with `--kv-compress-mode off`.
+See the [dispatch limits](docs/minimal_forward.md#dense-head128-attention)
+and [M40 evidence](https://github.com/GuyPaddock/m40-llm/blob/ea2713f3a9f1850a5a5755c9d294707604d937c8/docs/experiments/2026-12-11-maxwell-integration/long-context/results.md).
+
 ### Gemma 4 12B text generation
 
 Gemma 4 12B text GGUFs in Q8_0 and UD-Q8_K_XL use the single-sequence CUDA
