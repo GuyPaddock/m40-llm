@@ -131,3 +131,7 @@ cumulative regression qualification before publication.
    one-shot CLI separately from resident HTTP. Require identical
    stop and token IDs. No operator or isolated setting substitutes
    for a missing serving comparison.
+
+The [incremental protocol](incremental.md) fixes the smaller combined
+control. See [results](results.md) and [correctness](correctness.md)
+for the completed decisions, scope and reproduction.

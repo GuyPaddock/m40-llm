@@ -44,6 +44,10 @@ batched decode path before touching persistent decode or large-model fused-dequa
 - Update this file (`AGENTS.md`) as you complete high-level tasks. 
 
 ## Current Progress
+- Phase D research qualified exact Q8 down preparation and guarded
+  greedy token readback on the pinned Qwen default-cache request.
+  Keep both opt-in. The extra vocabulary copy missed the incremental
+  gate. See the [paired evidence](docs/experiments/2026-12-11-maxwell-integration/prepared-q8/results.md).
 - Phase C qualified M40LLM_LONG_CONTEXT_ATTENTION=1 for dense head128
   last-token attention at 8,193 through 8,448 positions. Both complete
   traces matched the independent scalar oracle. Keep the default off
