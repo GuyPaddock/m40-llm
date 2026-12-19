@@ -131,6 +131,8 @@ fn make_model_with_layer(
         forward_workspace: std::sync::Mutex::new(None),
         #[cfg(feature = "cuda")]
         materialized_weights: std::sync::Mutex::new(std::collections::HashMap::new()),
+        #[cfg(feature = "cuda")]
+        q8_execution: Default::default(),
         device_tensors,
         weights_len: 0,
         #[cfg(feature = "cuda")]

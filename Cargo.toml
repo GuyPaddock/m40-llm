@@ -19,6 +19,7 @@ cc = "1.0"
 [dependencies]
 chrono = { version = "0.4", optional = true, features = ["serde", "clock"] }
 rand = "0.8"
+ring = { version = "0.17", optional = true }
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
@@ -46,7 +47,7 @@ gguf-rs-lib = { version = "0.2", optional = true }
 logging = ["chrono"]
 nvcc = []
 server = ["dep:axum", "dep:tower-http"]
-cuda = []  # Enable CUDA compilation support
+cuda = ["dep:ring"]  # Enable CUDA compilation support
 # Enable extended GGUF integration via external crates
 # Off by default to keep minimal deps for non-integration builds
 gguf_ext = ["dep:gguf-llms", "dep:gguf-rs-lib"]

@@ -71,6 +71,8 @@ fn forward_one_token_minimal_smoke() -> Result<()> {
         forward_workspace: std::sync::Mutex::new(None),
         #[cfg(feature = "cuda")]
         materialized_weights: std::sync::Mutex::new(HashMap::new()),
+        #[cfg(feature = "cuda")]
+        q8_execution: Default::default(),
         device_tensors: HashMap::new(),
         weights_len: 0,
         #[cfg(feature = "cuda")]

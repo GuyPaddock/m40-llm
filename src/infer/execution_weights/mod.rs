@@ -6,6 +6,12 @@ use crate::gguf::GgmlDType;
 use anyhow::{ensure, Context, Result};
 
 #[cfg(feature = "cuda")]
+mod cache;
+#[cfg(feature = "cuda")]
+pub use cache::{Q8ExecutionCache, Q8ExecutionStats};
+mod config;
+pub(super) use config::Preparation;
+#[cfg(feature = "cuda")]
 mod device;
 #[cfg(test)]
 mod tests;

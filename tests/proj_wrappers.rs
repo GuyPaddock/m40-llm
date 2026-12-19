@@ -133,6 +133,8 @@ fn qkv_project_f32xf16_f32_smoke() -> Result<()> {
         forward_workspace: std::sync::Mutex::new(None),
         #[cfg(feature = "cuda")]
         materialized_weights: std::sync::Mutex::new(HashMap::new()),
+        #[cfg(feature = "cuda")]
+        q8_execution: Default::default(),
         device_tensors: HashMap::new(),
         weights_len: 0,
         #[cfg(feature = "cuda")]
@@ -278,6 +280,8 @@ fn out_proj_f32xf16_f32_smoke() -> Result<()> {
         forward_workspace: std::sync::Mutex::new(None),
         #[cfg(feature = "cuda")]
         materialized_weights: std::sync::Mutex::new(HashMap::new()),
+        #[cfg(feature = "cuda")]
+        q8_execution: Default::default(),
         device_tensors: HashMap::new(),
         weights_len: 0,
         #[cfg(feature = "cuda")]
