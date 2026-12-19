@@ -206,6 +206,12 @@ mod ffi {
             N: i32,
             K: i32,
         ) -> i32;
+        pub fn m40llm_q8_greedy_token(
+            ctx: *mut M40llmCudaContext,
+            logits: *const c_void,
+            n: u32,
+            token: *mut c_void,
+        ) -> i32;
         pub fn m40llm_q8_split_row(
             ctx: *mut M40llmCudaContext,
             x: *const c_void,
@@ -1889,6 +1895,37 @@ impl CudaContext {
             let _ = (d_a_f32, d_b_f16, d_c_f32, m, n, k);
             Ok(())
         }
+    }
+
+    /// # Safety
+    /// Logits must contain n initialized floats ready on the prefill stream,
+    /// disjoint from the scratch word. A sentinel requests CPU sampling.
+    #[cfg(feature = "cuda")]
+    pub(crate) unsafe fn q8_greedy_token(
+        &self,
+        logits: *const c_void,
+        n: usize,
+        token: &DeviceBuffer,
+    ) -> Result<Option<u32>> {
+        anyhow::ensure!(
+            token.belongs_to(self) && token.bytes() == 4,
+            "invalid token buffer"
+        );
+        let n = u32::try_from(n)?;
+        {
+            let _g = self.inner.lock.lock().unwrap();
+            let rc =
+                ffi::m40llm_q8_greedy_token(self.inner.raw.as_ptr(), logits, n, token.as_mut_ptr());
+            if rc != 0 {
+                anyhow::bail!("m40llm_q8_greedy_token failed: {rc}");
+            }
+            record_async_kernel("q8_greedy_token");
+        }
+        self.synchronize_stream(CudaStream::Prefill)?;
+        let mut value = u32::MAX;
+        self.memcpy_d2h(std::ptr::addr_of_mut!(value).cast(), token.as_ptr(), 4)?;
+        anyhow::ensure!(value < n || value == u32::MAX, "invalid greedy token");
+        Ok((value != u32::MAX).then_some(value))
     }
 
     /// # Safety

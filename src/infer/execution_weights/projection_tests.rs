@@ -203,3 +203,42 @@ fn dispatch_uses_only_selected_single_rows() -> Result<()> {
     assert!(err.to_string().contains("stale prepared Q8 identity"));
     Ok(())
 }
+
+#[test]
+#[ignore = "requires M40"]
+fn device_greedy_respects_stable_softmax_ties() -> Result<()> {
+    use crate::sampling::{Sampler, SamplerConfig};
+    let ctx = CudaContext::new_m40()?;
+    let token = DeviceBuffer::new_tagged(&ctx, 4, "test_token")?;
+    let mut sampler = Sampler::new(SamplerConfig {
+        top_k: Some(1),
+        ..Default::default()
+    });
+    let mut distant = vec![-8.0; 151936];
+    distant[151645] = 7.0;
+    distant[511] = 7.0;
+    let mut stop = distant.clone();
+    stop[511] = -8.0;
+    for (values, expected) in [
+        (vec![0.0, -0.0], Some(0)),
+        (vec![1.0], Some(0)),
+        (vec![-1.0, -1.0, -1.0], Some(0)),
+        (distant, Some(511)),
+        (stop, Some(151645)),
+        (vec![0.0, 1.0e-9], None),
+        (vec![0.0, 1.0e-4], Some(1)),
+        (vec![f32::NEG_INFINITY, f32::NEG_INFINITY], None),
+        (vec![1.0, f32::NAN], None),
+        (vec![1.0, f32::INFINITY], None),
+    ] {
+        let input = upload(&ctx, &values)?;
+        let got = unsafe { ctx.q8_greedy_token(input.as_ptr(), values.len(), &token)? };
+        assert_eq!(got, expected);
+        if let Some(id) = got {
+            assert_eq!(id as usize, sampler.sample(&values)?);
+        }
+    }
+    assert_eq!(sampler.sample(&[0.0, 1.0e-9])?, 0);
+    assert_eq!(sampler.sample_greedy(&[0.0, 1.0e-9])?, 1);
+    Ok(())
+}
