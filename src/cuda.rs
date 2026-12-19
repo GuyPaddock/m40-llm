@@ -799,6 +799,11 @@ unsafe impl Sync for DeviceBuffer {}
 
 #[cfg(feature = "cuda")]
 impl DeviceBuffer {
+    /// Context clones share ownership. A new context on the same GPU does not.
+    pub(crate) fn belongs_to(&self, ctx: &CudaContext) -> bool {
+        Arc::ptr_eq(&self.ctx.inner, &ctx.inner)
+    }
+
     #[track_caller]
     pub fn new_tagged(ctx: &CudaContext, bytes: usize, tag: &str) -> Result<Self> {
         let ptr = ctx.device_malloc_tagged(bytes, tag)?;
