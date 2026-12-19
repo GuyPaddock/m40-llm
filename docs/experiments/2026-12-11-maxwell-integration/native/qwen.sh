@@ -9,8 +9,23 @@ main_bin="$matrix/cuda,server-1.bin"
 candidate_bin="$main_bin"
 candidate_sha=$(awk 'NR==1{print $1}' "$matrix/cuda,server-1.sha256")
 base_sha="$candidate_sha"
+# Optional paired builds compare a fixed cache policy on the two binaries.
+# With no additional arguments keep the original Phase B cache comparison.
+comparison=${2:-cache}
+if [[ "$comparison" != cache ]]; then
+    [[ "$comparison" == dense || "$comparison" == default ]]
+    matrix=${3:?new build directory}
+    baseline=${4:?predecessor build directory}
+    test -f "$baseline/built"
+    test ! -s "$baseline/status"
+    main_bin="$baseline/cuda,server-1.bin"
+    base_sha=$(awk 'NR==1{print $1}' "$baseline/cuda,server-1.sha256")
+    candidate_bin="$matrix/cuda,server-1.bin"
+    candidate_sha=$(awk 'NR==1{print $1}' "$matrix/cuda,server-1.sha256")
+fi
 qwen_hash=4420ccb0f1d9e12811d04ae2a28ec881469305f813c62d86c10e595ef8e0111d
 start_study "$1" "$HOME/.ollama/models/blobs/sha256-$qwen_hash" "$qwen_hash" "$matrix"
+if [[ "$comparison" != cache ]]; then cat "$baseline/revision" >> "$out/preflight.txt"; fi
 test "$(git -C "$workspace/main-baseline" rev-parse HEAD)" = dd81f0501e099eb94fff5353ec0b62c03cb3ac9c
 test -z "$(git -C "$workspace/main-baseline" status --porcelain)"
 admission="$workspace/main-baseline/docs/experiments/2026-11-21-main-baseline/models.jsonl.gz"
@@ -32,7 +47,10 @@ configure() {
     clear_flags
     binary="$candidate_bin"
     binary_args=()
-    if [[ "$1" == 1 ]]; then binary_args+=(--kv-compress-mode off); fi
+    if [[ "$comparison" != cache && "$1" == 0 ]]; then binary="$main_bin"; fi
+    if [[ "$comparison" == dense || ( "$comparison" == cache && "$1" == 1 ) ]]; then
+        binary_args+=(--kv-compress-mode off)
+    fi
 }
 # Untimed separate CLI ID trace and streamed HTTP timing companion for each arm.
 for arm in 0 1; do
@@ -76,6 +94,10 @@ for arm in 0 1; do
 done
 signature_equal=true
 if ! cmp -s "$out/ids-0.json" "$out/ids-1.json"; then signature_equal=false; fi
+if [[ "$comparison" != cache ]]; then
+    test "$signature_equal" == true
+    cmp "$out/cli-0.stdout" "$out/cli-1.stdout"
+fi
 # One server resident at a time. Both arms get a full warmup per fresh process.
 series() {
     local phase=$1 begin=$2 end=$3 trial arm label

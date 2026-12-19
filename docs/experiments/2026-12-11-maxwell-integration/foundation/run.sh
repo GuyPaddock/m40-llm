@@ -14,6 +14,13 @@ if [[ -n ${3:-} ]]; then
     candidate_bin="$build/cuda,server-1.bin"
     candidate_sha=$(awk 'NR==1{print $1}' "$build/cuda,server-1.sha256")
 fi
+if [[ -n ${4:-} ]]; then
+    baseline=$4
+    test -f "$baseline/built"
+    test ! -s "$baseline/status"
+    main_bin="$baseline/cuda,server-1.bin"
+    base_sha=$(awk 'NR==1{print $1}' "$baseline/cuda,server-1.sha256")
+fi
 binary_args=()
 case "$cohort" in
     tiny-dense) binary_args+=(--kv-compress-mode off) ;;
@@ -21,6 +28,7 @@ case "$cohort" in
     *) exit 2 ;;
 esac
 start_study "$2" "$HOME/.cache/m40-llm/models/TinyLlama-1.1B-Chat-v1.0.f16.gguf" "$tiny_hash" "$build"
+if [[ -n ${4:-} ]]; then cat "$baseline/revision" >> "$out/preflight.txt"; fi
 admission="$workspace/main-baseline/docs/experiments/2026-11-21-main-baseline/models.jsonl.gz"
 test "$(git -C "$workspace/main-baseline" rev-parse HEAD)" = dd81f0501e099eb94fff5353ec0b62c03cb3ac9c
 test -z "$(git -C "$workspace/main-baseline" status --porcelain)"
