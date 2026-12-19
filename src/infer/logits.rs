@@ -10,6 +10,22 @@ use anyhow::Context;
 use anyhow::Result;
 use std::ffi::c_void;
 
+pub(crate) enum Prediction {
+    Logits(Vec<f32>),
+    #[cfg(feature = "cuda")]
+    Greedy(u32),
+}
+
+#[cfg(feature = "cuda")]
+impl Prediction {
+    pub(crate) fn into_logits(self) -> Result<Vec<f32>> {
+        match self {
+            Self::Logits(row) => Ok(row),
+            Self::Greedy(_) => anyhow::bail!("expected a complete logit vector"),
+        }
+    }
+}
+
 impl LoadedModel {
     /// # Safety
     /// Compute logits = H (1xD f32) × W^T (D×V f16) -> (1xV f32) using device GEMM and return host Vec<f32>.
@@ -60,6 +76,21 @@ impl LoadedModel {
         d_logits: *mut c_void,
         d_norm_hidden: Option<*mut c_void>,
     ) -> Result<Vec<f32>> {
+        self.predict_from_hidden_into(d_hidden_f32, d_logits, d_norm_hidden, None)?
+            .into_logits()
+    }
+
+    /// # Safety
+    /// Same scratch contract as logits_from_hidden_into. A supplied
+    /// token slot must be separate from logits and both hidden buffers.
+    #[cfg(feature = "cuda")]
+    pub(crate) unsafe fn predict_from_hidden_into(
+        &self,
+        d_hidden_f32: *const c_void,
+        d_logits: *mut c_void,
+        d_norm_hidden: Option<*mut c_void>,
+        token: Option<&DeviceBuffer>,
+    ) -> Result<Prediction> {
         let (name, lm, d_model, vocab, _) = self.map_lm_head()?;
         let d_w = self.tensor_device_ptr(&name, &lm)?;
         // Ensure any decode-stream work producing the final hidden state has
@@ -99,7 +130,19 @@ impl LoadedModel {
         )
         .with_context(|| format!("lm_head GEMM failed: m=1 n={vocab} k={d_model} tensor={name}"))?;
         timing::log("logits.lm_head_gemm", gemm_start.elapsed());
-        self.cuda.synchronize_stream(CudaStream::Prefill)?;
+        if let Some(slot) = token {
+            anyhow::ensure!(
+                lm.dtype == crate::gguf::GgmlDType::Q8_0,
+                "device sampling requires a Q8 head"
+            );
+            // The native Q8 head produces logits on the prefill stream.
+            // The synchronous token read also fences a full-row fallback.
+            if let Some(id) = self.cuda.q8_greedy_token(d_logits, vocab, slot)? {
+                return Ok(Prediction::Greedy(id));
+            }
+        } else {
+            self.cuda.synchronize_stream(CudaStream::Prefill)?;
+        }
         let bytes_logits = vocab
             .checked_mul(std::mem::size_of::<f32>())
             .context("logits byte size overflow")?;
@@ -112,7 +155,7 @@ impl LoadedModel {
         for ch in host.chunks_exact(4) {
             logits.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
         }
-        Ok(logits)
+        Ok(Prediction::Logits(logits))
     }
 
     /// # Safety

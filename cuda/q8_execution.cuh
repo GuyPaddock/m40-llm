@@ -1,3 +1,5 @@
+#include <math_constants.h>
+
 // Each output follows the GGUF single-row path's exact FP32 accumulation.
 __global__ void q8_split_row(
     const float* __restrict__ x, const __half* __restrict__ scales,
@@ -64,4 +66,50 @@ extern "C" int m40llm_q8_split_row(
     if (cudaGetLastError() != cudaSuccess) return -4;
     if (sync && cudaStreamSynchronize(ctx->prefill_stream) != cudaSuccess) return -5;
     return 0;
+}
+
+// Match the stable top-k=1 sampler. If softmax rounding could promote
+// an earlier token, request the original full-vector host path instead.
+__global__ void q8_greedy_token(const float* logits, unsigned n, unsigned* token) {
+    __shared__ float values[256];
+    __shared__ unsigned indices[256];
+    const unsigned tid = threadIdx.x;
+    float best = -CUDART_INF_F;
+    unsigned index = ~0u;
+    bool invalid = false;
+    for (unsigned i = tid; i < n; i += blockDim.x) {
+        float x = logits[i];
+        invalid |= !isfinite(x);
+        if (x > best) {
+            best = x;
+            index = i;
+        }
+    }
+    values[tid] = best;
+    indices[tid] = index;
+    __syncthreads();
+    for (unsigned stride = 128; stride; stride >>= 1) {
+        if (tid < stride) {
+            float other = values[tid + stride];
+            unsigned id = indices[tid + stride];
+            if (other > values[tid] || (other == values[tid] && id < indices[tid])) {
+                values[tid] = other;
+                indices[tid] = id;
+            }
+        }
+        __syncthreads();
+    }
+    // 1e-5 at unit temperature leaves a margin over FP32 rounding in
+    // both exp(x - max) and division by the common softmax denominator.
+    for (unsigned i = tid; i < indices[0] && i < n; i += blockDim.x)
+        invalid |= values[0] - logits[i] <= 1.e-5f;
+    const int fallback = __syncthreads_or(invalid);
+    if (tid == 0) *token = fallback ? ~0u : indices[0];
+}
+
+extern "C" int m40llm_q8_greedy_token(M40llmCudaContext* ctx, const float* logits,
+    unsigned n, unsigned* token) {
+    if (!ctx || !logits || !token || !n || n > 0x7fffffffu) return -1;
+    q8_greedy_token<<<1, 256, 0, ctx->prefill_stream>>>(logits, n, token);
+    return cudaGetLastError() == cudaSuccess ? 0 : -2;
 }
