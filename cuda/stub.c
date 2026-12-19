@@ -82,6 +82,12 @@ int m40llm_gemm_f32xf16_gguf_f32(M40llmCudaContext* ctx, const void* d_A_f32, co
     (void)ctx; (void)d_A_f32; (void)d_B_f16; (void)d_C_f32; (void)M; (void)N; (void)K; return -1;
 }
 
+int m40llm_q8_split_row(M40llmCudaContext* ctx, const float* x, const void* scales,
+    const int8_t* codes, float* y, int n, int k, int sync) {
+    (void)ctx; (void)x; (void)scales; (void)codes; (void)y;
+    (void)n; (void)k; (void)sync; return -1;
+}
+
 int m40llm_gemm_f32xq8_0_gguf_f32(M40llmCudaContext* ctx, const void* d_A_f32, const void* d_B_q8_0, void* d_C_f32, int M, int N, int K) {
     (void)ctx; (void)d_A_f32; (void)d_B_q8_0; (void)d_C_f32; (void)M; (void)N; (void)K; return -1;
 }

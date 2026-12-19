@@ -90,3 +90,6 @@ pub(super) struct HostQ8ExecutionWeight {
     scales: Vec<u8>,
     values: Vec<u8>,
 }
+
+#[cfg(all(test, feature = "cuda", nvcc))]
+mod projection_tests;

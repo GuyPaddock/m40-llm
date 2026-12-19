@@ -211,3 +211,37 @@ mod tests {
         Ok(())
     }
 }
+
+impl Q8ExecutionCache {
+    /// Recheck the selected model view before handing device planes to
+    /// the single-row kernel. Native GEMV owns all unselected weights.
+    pub(in crate::infer) fn lookup(
+        &self,
+        model: &LoadedModel,
+        ptr: *const std::ffi::c_void,
+        k: i32,
+        n: i32,
+    ) -> Result<Option<&DeviceQ8ExecutionWeight>> {
+        let Some(weight) = self.weights.get(&(ptr as usize)) else {
+            return Ok(None);
+        };
+        let source = &weight.source;
+        let view = model
+            .device_tensor(&source.name)
+            .context("prepared Q8 source removed")?;
+        ensure!(
+            weight.belongs_to(&model.cuda)
+                && model.tensor_device_ptr(&source.name, view)? == ptr
+                && source.input == k as usize
+                && source.output == n as usize
+                && view.byte_offset == source.offset as u64
+                && view.nbytes == source.bytes
+                && view.strides == [source.output, 1]
+                && view.shape == [source.input as u64, source.output as u64]
+                && view.dtype == crate::gguf::GgmlDType::Q8_0,
+            "stale prepared Q8 identity for {}",
+            source.name
+        );
+        Ok(Some(weight))
+    }
+}
