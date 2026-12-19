@@ -23,6 +23,12 @@ if [[ "$comparison" != cache ]]; then
     candidate_bin="$matrix/cuda,server-1.bin"
     candidate_sha=$(awk 'NR==1{print $1}' "$matrix/cuda,server-1.sha256")
 fi
+# Optional named execution arms are restricted to matched cache policies.
+if (( $# > 4 )); then
+    [[ "$comparison" != cache && $# == 6 ]]
+    source "$here/../prepared-q8/arms.sh"
+    execution_arms=("$5" "$6")
+fi
 qwen_hash=4420ccb0f1d9e12811d04ae2a28ec881469305f813c62d86c10e595ef8e0111d
 start_study "$1" "$HOME/.ollama/models/blobs/sha256-$qwen_hash" "$qwen_hash" "$matrix"
 if [[ "$comparison" != cache ]]; then cat "$baseline/revision" >> "$out/preflight.txt"; fi
@@ -45,6 +51,9 @@ layers=36
 stop_ids=$(jq -c .stop_ids "$out/main-prompt-ids.json")
 configure() {
     clear_flags
+    if declare -p execution_arms >/dev/null 2>&1; then
+        select_q8_arm "${execution_arms[$1]}"
+    fi
     binary="$candidate_bin"
     binary_args=()
     if [[ "$comparison" != cache && "$1" == 0 ]]; then binary="$main_bin"; fi
