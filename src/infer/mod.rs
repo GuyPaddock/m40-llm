@@ -27,4 +27,5 @@ pub use execution_weights::{Q8ExecutionCache, Q8ExecutionStats};
 pub use forward::{ForwardBatchItem, ForwardPrefillSequence};
 #[cfg(feature = "cuda")]
 pub use kv::with_exact_block_staging;
+pub(crate) use logits::Prediction;
 pub use types::{DeviceTensorView, LoadedModel, ModelConfig, StandardLayerWeights};

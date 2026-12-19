@@ -3,7 +3,7 @@ use anyhow::{Context, Result};
 #[cfg(feature = "cuda")]
 use crate::cuda::{CudaContext, CudaStream};
 use crate::decode::StoppingCriteria;
-use crate::infer::LoadedModel;
+use crate::infer::{LoadedModel, Prediction};
 #[cfg(feature = "cuda")]
 use crate::kv_compression::KvCompressMode;
 use crate::kv_compression::{
@@ -502,6 +502,24 @@ pub fn generate_text(model: &LoadedModel, options: GenerateOptions) -> Result<Ge
     let mut logits_call_count = 0usize;
     let capture_logits = kv_logit_compare_enabled();
     let capture_logit_trace = kv_logit_trace_enabled();
+    #[cfg(feature = "cuda")]
+    let token_slot = if options.top_k == Some(1)
+        && options.temperature.is_none()
+        && options.top_p.is_none()
+        && !capture_logits
+        && !capture_logit_trace
+        && std::env::var("M40LLM_CUDA_GREEDY_ARGMAX").as_deref() == Ok("1")
+        && std::env::var("M40LLM_LOGITS_LOG").as_deref() != Ok("1")
+        && model.map_lm_head()?.1.dtype == crate::gguf::GgmlDType::Q8_0
+    {
+        Some(crate::cuda::DeviceBuffer::new_tagged(
+            &model.cuda,
+            4,
+            "generate:q8_token",
+        )?)
+    } else {
+        None
+    };
     let mut prompt_logits_snapshot = None;
     let mut first_decode_logits_snapshot = None;
     let mut generated_logit_trace = Vec::new();
@@ -511,8 +529,15 @@ pub fn generate_text(model: &LoadedModel, options: GenerateOptions) -> Result<Ge
     #[cfg(feature = "cuda")]
     let mut prompt_forward_sync_diag = None;
     let mut logits_fn = {
-        |ids: &[u32]| -> anyhow::Result<Vec<f32>> {
+        |ids: &[u32]| -> anyhow::Result<Prediction> {
             let timed_logits_fn_start = std::time::Instant::now();
+            #[cfg(feature = "cuda")]
+            if let Some(slot) = token_slot.as_ref().filter(|_| logits_call_count > 0) {
+                let prediction = decode_session.predict_next(ids, slot);
+                generated_decode_elapsed += timed_logits_fn_start.elapsed();
+                logits_call_count += 1;
+                return prediction;
+            }
             let result = {
                 let logits_fn_start = std::time::Instant::now();
 
@@ -799,7 +824,7 @@ pub fn generate_text(model: &LoadedModel, options: GenerateOptions) -> Result<Ge
                 }
             }
             logits_call_count += 1;
-            result
+            result.map(Prediction::Logits)
         }
     };
 
@@ -812,7 +837,7 @@ pub fn generate_text(model: &LoadedModel, options: GenerateOptions) -> Result<Ge
         if stopping.should_stop(&generated) {
             break;
         }
-        let logits = logits_fn(&ids).with_context(|| {
+        let prediction = logits_fn(&ids).with_context(|| {
             format!(
                 concat!(
                     "generation failed after {} generated tokens ",
@@ -835,17 +860,22 @@ pub fn generate_text(model: &LoadedModel, options: GenerateOptions) -> Result<Ge
                     .as_str()
             )
         })?;
-        if logits.is_empty() {
-            anyhow::bail!("logits_fn returned empty logits");
-        }
-        let next = sampler.sample(&logits)? as u32;
-        if capture_logit_trace {
-            generated_logit_trace.push(GeneratedLogitTraceStep {
-                step: generated.len(),
-                sampled_token_id: next,
-                logits: logits.clone(),
-            });
-        }
+        let next = match prediction {
+            #[cfg(feature = "cuda")]
+            Prediction::Greedy(id) => id,
+            Prediction::Logits(logits) => {
+                anyhow::ensure!(!logits.is_empty(), "logits_fn returned empty logits");
+                let next = sampler.sample(&logits)? as u32;
+                if capture_logit_trace {
+                    generated_logit_trace.push(GeneratedLogitTraceStep {
+                        step: generated.len(),
+                        sampled_token_id: next,
+                        logits,
+                    });
+                }
+                next
+            }
+        };
         ids.push(next);
         generated.push(next);
         if std::env::var("M40LLM_DECODE_LOG").ok().as_deref() == Some("1") {
