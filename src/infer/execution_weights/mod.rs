@@ -5,6 +5,8 @@ use super::DeviceTensorView;
 use crate::gguf::GgmlDType;
 use anyhow::{ensure, Context, Result};
 
+#[cfg(feature = "cuda")]
+mod device;
 #[cfg(test)]
 mod tests;
 
