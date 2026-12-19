@@ -30,3 +30,14 @@ at 412eb56f0fe2a598ef66e77d2190bc9ccf9090b4.
 | 3595748693ef93d48492db7c43d72aa038021678 | Native qualification protocol. Reuse November serving and measurement code at 412eb56f0fe2a598ef66e77d2190bc9ccf9090b4 and the prompt records from dd81f0501e099eb94fff5353ec0b62c03cb3ac9c. |
 | 6d8f55204a6f84073a2799d9a77ec91ed33c6032 | Extend the GPU process attribution from 3cdfd19b7c09a3d65f0f9d092221614806fe3a72 to individual serving invocations. Add timestamps outside Qwen CLI timing. The original native build remains at 3595748693ef93d48492db7c43d72aa038021678. |
 | a15884ab8845b5da7e69a5562f983d34e2c5b5bc | Document Q8_0 tensor and head admission, native FP32 reduction, KV independence and limits of the canary in README.md, docs/minimal_forward.md and AGENTS.md. |
+
+## Long-context research on research/1211-long-context
+
+| Revision | Purpose and source |
+| --- | --- |
+| 7cc4647876f223da184801e37c09bdd69ed128e6 | Published Phase B baseline and parent of this worktree. |
+| 6f316696c7fa750086b935ab91486d541c61ee67 | Freeze the operator and model tests. Adapt 86e15affca6975a44689156cb584f2ff8918e9d1. |
+| 10bac0da695fe554ef5cd74d35439a57e2653c18 | Replay CLI-only GPU samples without a server PID file and permit one build per invocation. |
+| 1788e72d806e97d602f7f34419997c583278e77b | Share complete dots within one query head, retaining scalar order and extending fce893cd272b0e040071772839ae54ae0da7f889 dispatch. |
+| 91dc51c0778642f7cc5bcf43dc6df7c43839242c | Run the historical inputs and paired reader from 412eb56f0fe2a598ef66e77d2190bc9ccf9090b4. |
+| d3e99694eb9f97d92abaab703d3143435e57d260 | Generate the independent full-output scalar reference outside the censored timing cohort. |

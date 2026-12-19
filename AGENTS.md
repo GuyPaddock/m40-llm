@@ -44,6 +44,11 @@ batched decode path before touching persistent decode or large-model fused-dequa
 - Update this file (`AGENTS.md`) as you complete high-level tasks. 
 
 ## Current Progress
+- Phase C on research/1211-long-context qualified exact opt-in dense
+  head128 attention at 8,193 through 8,448 positions on the M40.
+  The historical long input completed within one hour. Keep routing
+  unchanged. No paired long throughput estimate exists. See the
+  [report and evidence](docs/experiments/2026-12-11-maxwell-integration/long-context/results.md).
 - Maxwell integration Phase B has native Q8_0 projection and head support.
   The Qwen2.5-3B canary passed on the M40 in both cache modes with and
   without cuBLAS. The short serving comparison preserved the 512
