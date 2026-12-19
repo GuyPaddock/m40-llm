@@ -1,0 +1,213 @@
+//! Build the complete selection before allocating any execution planes.
+use super::device::DeviceQ8ExecutionWeight;
+use super::{HostQ8ExecutionWeight, Preparation, Q8SourceIdentity};
+use crate::cuda::CudaContext;
+use crate::infer::{DeviceTensorView, LoadedModel};
+use anyhow::{ensure, Context, Result};
+use ring::digest;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct Q8ExecutionStats {
+    pub tensors: usize,
+    pub original_bytes: usize,
+    pub resident_bytes: usize,
+    pub largest_host_planes: usize,
+    pub hash_seconds: f64,
+    pub pack_seconds: f64,
+    pub setup_seconds: f64,
+}
+
+/// Bound to the model's uploaded GGUF pointers and context. The empty
+/// default never hashes, repacks or allocates device memory.
+#[derive(Debug, Default)]
+pub struct Q8ExecutionCache {
+    weights: HashMap<usize, DeviceQ8ExecutionWeight>,
+    stats: Q8ExecutionStats,
+}
+
+impl Q8ExecutionCache {
+    pub fn stats(&self) -> &Q8ExecutionStats {
+        &self.stats
+    }
+
+    pub(in crate::infer) fn prepare(
+        model: &LoadedModel,
+        config: Preparation,
+        file: &[u8],
+    ) -> Result<Self> {
+        let start = Instant::now();
+        let sha = digest::digest(&digest::SHA256, file).as_ref().try_into()?;
+        let hash_seconds = start.elapsed().as_secs_f64();
+        let mut cache = Self::build(model, config, sha, DeviceQ8ExecutionWeight::upload)?;
+        cache.stats.hash_seconds = hash_seconds;
+        cache.stats.setup_seconds = start.elapsed().as_secs_f64();
+        Ok(cache)
+    }
+
+    fn build(
+        model: &LoadedModel,
+        config: Preparation,
+        sha: [u8; 32],
+        mut upload: impl FnMut(&CudaContext, &HostQ8ExecutionWeight) -> Result<DeviceQ8ExecutionWeight>,
+    ) -> Result<Self> {
+        ensure!(
+            !model.d_weights_base.is_null(),
+            "missing original GGUF upload"
+        );
+        ensure!(
+            model.device_tensors.len() == model.gguf.tensors.len(),
+            "duplicate or missing GGUF tensor name"
+        );
+        let mut addresses = HashSet::new();
+        let mut plan = Vec::new();
+        let mut select = |view: &DeviceTensorView| -> Result<()> {
+            let mut matches = model
+                .device_tensors
+                .iter()
+                .filter(|(_, v)| v.dptr == view.dptr);
+            let (name, original) = matches.next().context("Q8 tensor not in model")?;
+            ensure!(matches.next().is_none(), "ambiguous Q8 source {name}");
+            let ptr = model.tensor_device_ptr(name, original)? as usize;
+            ensure!(addresses.insert(ptr), "duplicate prepared Q8 source {name}");
+            let source = Q8SourceIdentity::new(sha, name, original)?;
+            ensure!(
+                source == Q8SourceIdentity::new(sha, name, view)?,
+                "Q8 source mismatch for {name}"
+            );
+            plan.push((ptr, source));
+            Ok(())
+        };
+        for i in 0..model.model_config.block_count as usize {
+            select(&model.map_standard_layer(i)?.w_down)?;
+        }
+        let total = config.admit(plan.iter().map(|(_, s)| s.resident_bytes()))?;
+        let mut stats = Q8ExecutionStats {
+            tensors: plan.len(),
+            original_bytes: model.weights_len,
+            ..Default::default()
+        };
+        let mut weights = HashMap::with_capacity(plan.len());
+        for (ptr, source) in plan {
+            let start = Instant::now();
+            let host = source.pack(&model.host_weights)?;
+            stats.pack_seconds += start.elapsed().as_secs_f64();
+            stats.largest_host_planes = stats
+                .largest_host_planes
+                .max(host.scales.len() + host.values.len());
+            let weight = upload(&model.cuda, &host)?;
+            ensure!(
+                weight.source == source
+                    && weight.belongs_to(&model.cuda)
+                    && weight.resident_bytes() == source.resident_bytes(),
+                "invalid prepared Q8 upload for {}",
+                source.name
+            );
+            stats.resident_bytes += weight.resident_bytes();
+            weights.insert(ptr, weight);
+        }
+        ensure!(
+            stats.resident_bytes == total,
+            "prepared Q8 allocation differs from plan"
+        );
+        Ok(Self { weights, stats })
+    }
+}
+
+#[cfg(all(test, nvcc))]
+mod tests {
+    use super::*;
+    use crate::gguf::load_gguf;
+    use std::path::PathBuf;
+
+    #[test]
+    #[ignore = "requires the pinned Qwen2.5-3B Q8_0 model on an isolated M40"]
+    fn qwen_preparation_owns_only_admitted_tensors() -> Result<()> {
+        let path =
+            PathBuf::from(std::env::var_os("M40LLM_Q8_GENERATION_MODEL").context("set Qwen GGUF")?);
+        let load = |config| {
+            LoadedModel::load_with_preparation(load_gguf(&path)?, std::fs::read(&path)?, -1, config)
+        };
+        let down = Preparation { budget: 823 << 20 };
+        let initial = CudaContext::total_device_bytes();
+        let mut native = load(None)?;
+        assert!(native.q8_execution.weights.is_empty());
+        let original = native.weights_len;
+        assert_eq!(CudaContext::total_device_bytes(), initial + original);
+        let insufficient = Preparation { budget: 822 << 20 };
+        let err = Q8ExecutionCache::build(&native, insufficient, [0; 32], |_, _| {
+            panic!("over-budget upload")
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("needs 862322688 bytes"));
+        let mut calls = 0;
+        let err = Q8ExecutionCache::build(&native, down, [0; 32], |ctx, host| {
+            calls += 1;
+            if calls == 2 {
+                assert_eq!(
+                    CudaContext::total_device_bytes(),
+                    initial + original + 23953408
+                );
+                anyhow::bail!("injected failure after layer 0");
+            }
+            DeviceQ8ExecutionWeight::upload(ctx, host)
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "injected failure after layer 0");
+        assert_eq!(CudaContext::total_device_bytes(), initial + original);
+        let name = "blk.0.ffn_down.weight";
+        let ptr = native.device_tensors[name].dptr;
+        let alias = "blk.1.ffn_down.weight";
+        let other = native.device_tensors[alias].dptr;
+        native.device_tensors.get_mut(alias).unwrap().dptr = ptr;
+        let reject = |model: &LoadedModel| {
+            Q8ExecutionCache::build(model, down, [0; 32], |_, _| {
+                panic!("invalid identity upload")
+            })
+            .unwrap_err()
+            .to_string()
+        };
+        assert!(reject(&native).contains("ambiguous Q8 source"));
+        native.device_tensors.get_mut(alias).unwrap().dptr = other;
+        native.device_tensors.get_mut(name).unwrap().dptr = ptr.wrapping_byte_add(2);
+        assert!(reject(&native).contains("!= base"));
+        native.device_tensors.get_mut(name).unwrap().dptr = ptr;
+
+        let prepared = load(Some(down))?;
+        let cache = &prepared.q8_execution;
+        assert_eq!(cache.stats.tensors, 36);
+        assert_eq!(cache.stats.original_bytes, original);
+        assert_eq!(cache.stats.resident_bytes, 862322688);
+        assert_eq!(cache.stats.largest_host_planes, 23953408);
+        assert_eq!(cache.weights.len(), 36);
+        let expected = "4420ccb0f1d9e12811d04ae2a28ec881469305f813c62d86c10e595ef8e0111d";
+        for (&ptr, weight) in &cache.weights {
+            assert!(weight.source.name.ends_with(".ffn_down.weight"));
+            assert_eq!(
+                prepared.device_tensors[&weight.source.name].dptr as usize,
+                ptr
+            );
+            assert!(weight.belongs_to(&prepared.cuda));
+            assert!(!weight.belongs_to(&native.cuda));
+            for (byte, hex) in weight
+                .source
+                .model_sha256
+                .iter()
+                .zip(expected.as_bytes().chunks_exact(2))
+            {
+                assert_eq!(*byte, u8::from_str_radix(std::str::from_utf8(hex)?, 16)?);
+            }
+        }
+        let live = original + cache.stats.resident_bytes;
+        assert_eq!(CudaContext::total_device_bytes(), initial + original + live);
+        drop(native);
+        assert_eq!(CudaContext::total_device_bytes(), initial + live);
+        let owner = prepared.cuda.clone();
+        drop(prepared);
+        assert_eq!(CudaContext::total_device_bytes(), initial + original);
+        drop(owner);
+        assert_eq!(CudaContext::total_device_bytes(), initial);
+        Ok(())
+    }
+}

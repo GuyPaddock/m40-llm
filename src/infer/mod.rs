@@ -22,6 +22,8 @@ pub use batch::{
     VarlenPrefillTile, VarlenPrefillTileSelection,
 };
 #[cfg(feature = "cuda")]
+pub use execution_weights::{Q8ExecutionCache, Q8ExecutionStats};
+#[cfg(feature = "cuda")]
 pub use forward::{ForwardBatchItem, ForwardPrefillSequence};
 #[cfg(feature = "cuda")]
 pub use kv::with_exact_block_staging;
