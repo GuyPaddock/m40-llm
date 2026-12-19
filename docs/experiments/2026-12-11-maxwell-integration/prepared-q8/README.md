@@ -57,3 +57,22 @@ for step in parity build matrix retrieval gemma tiny-default tiny-dense qwen-def
     bash "$q8/qualify.sh" "$step" || break
 done
 ```
+
+## Transfer correction and fresh run
+
+The first matrix at 19a4407d1e55c749d24a2132ab942452bc1113ad
+stopped on a device tie fixture returning 3 instead of 511. No serving
+cohort ran on that build. The immediate-consumer regression reproduced
+a stale read after a 151,936-float upload on unmodified main runtime
+sources and the integration runtime. Both cuBLAS settings failed on
+both revisions. The Phase 4 correction at
+ad217af2add49e09287b54a7e30464616faa65af addresses the missing
+completion wait on the general host copy.
+
+Keep the first run intact. Recreate the full workflow above under
+a fresh d/cumulative/recheck directory on the corrected build, with
+the same Phase C predecessor, predeclared workloads and thresholds.
+Require the original tie fixture and the transfer regression on all
+four CUDA configurations. Check the throughput impact of the added
+wait with both options disabled. No measurements are pooled across
+the source change.

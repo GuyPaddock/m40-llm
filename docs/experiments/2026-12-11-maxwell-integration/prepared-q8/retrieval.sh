@@ -3,7 +3,7 @@
 # diagnostic tests the truncation explanation without a timing comparison.
 set -euo pipefail
 source docs/experiments/2026-12-11-maxwell-integration/foundation/device.sh
-bdir="$RAW/d/cumulative"
+bdir="$RAW/d/cumulative/recheck"
 test "$(git rev-parse HEAD)" = "$(cat "$bdir/combined/revision")"
 test -z "$(git status --porcelain)"
 nvidia-smi --query-gpu=timestamp,uuid,memory.used,temperature.gpu,clocks.sm,utilization.gpu --format=csv --loop-ms=500 > "$bdir/retrieval-gpu.csv" &
