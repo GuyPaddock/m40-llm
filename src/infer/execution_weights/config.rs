@@ -1,10 +1,30 @@
 use anyhow::{ensure, Context, Result};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Joint {
+    #[default]
+    Native,
+    Only,
+}
+
+impl Joint {
+    fn parse(kernel: Option<&str>, ownership: Option<&str>) -> Result<Self> {
+        match (kernel.unwrap_or("native"), ownership) {
+            ("native", None) => Ok(Self::Native),
+            ("joint-shared-scales-128", None | Some("joint-only")) => Ok(Self::Only),
+            _ => anyhow::bail!(
+                "invalid M40LLM_Q8_FFN_KERNEL and M40LLM_Q8_FFN_OWNERSHIP combination"
+            ),
+        }
+    }
+}
+
 /// The budget covers the extra device planes. It does not include the
 /// original GGUF upload, model workspace or KV allocations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::infer) struct Preparation {
     pub(super) budget: usize,
+    pub(super) joint: Joint,
 }
 
 impl Preparation {
@@ -18,8 +38,16 @@ impl Preparation {
                 })
                 .transpose()
         }
+        let joint = Joint::parse(
+            read("M40LLM_Q8_FFN_KERNEL")?.as_deref(),
+            read("M40LLM_Q8_FFN_OWNERSHIP")?.as_deref(),
+        )?;
         let mode = read("M40LLM_Q8_EXECUTION_WEIGHTS")?.unwrap_or_else(|| "off".into());
         if matches!(mode.as_str(), "off" | "0") {
+            ensure!(
+                joint == Joint::Native,
+                "joint Q8 requires split preparation"
+            );
             return Ok(None);
         }
         ensure!(
@@ -28,10 +56,12 @@ impl Preparation {
         );
         let families = read("M40LLM_Q8_EXECUTION_FAMILIES")?;
         let budget = read("M40LLM_Q8_EXECUTION_BUDGET_MB")?;
-        Ok(Some(Self::parse(
+        let mut config = Self::parse(
             families.as_deref().unwrap_or("all"),
             budget.as_deref().unwrap_or("6144"),
-        )?))
+        )?;
+        config.joint = joint;
+        Ok(Some(config))
     }
 
     fn parse(families: &str, mib: &str) -> Result<Self> {
@@ -44,7 +74,14 @@ impl Preparation {
             matches!(families.trim(), "down" | "all"),
             "unsupported Q8 execution selection {families:?}, expected down or all"
         );
-        Ok(Self { budget })
+        Ok(Self::down(budget))
+    }
+
+    pub(super) fn down(budget: usize) -> Self {
+        Self {
+            budget,
+            joint: Joint::Native,
+        }
     }
 
     pub(super) fn admit(self, mut sizes: impl Iterator<Item = usize>) -> Result<usize> {
@@ -65,6 +102,18 @@ impl Preparation {
 mod tests {
     use super::*;
     #[test]
+    fn ownership_requires_the_joint_kernel() -> Result<()> {
+        let kernel = Some("joint-shared-scales-128");
+        assert_eq!(Joint::parse(None, None)?, Joint::Native);
+        assert_eq!(Joint::parse(kernel, None)?, Joint::Only);
+        assert!(Joint::parse(kernel, Some("retain-split")).is_err());
+        assert_eq!(Joint::parse(kernel, Some("joint-only"))?, Joint::Only);
+        assert!(Joint::parse(None, Some("joint-only")).is_err());
+        assert!(Joint::parse(Some("unknown"), None).is_err());
+        assert!(Joint::parse(kernel, Some("unknown")).is_err());
+        Ok(())
+    }
+    #[test]
     fn budget_counts_each_selected_qwen_plane_once() -> Result<()> {
         for families in ["down", "all"] {
             let config = Preparation::parse(families, "823")?;
@@ -73,7 +122,7 @@ mod tests {
             assert_eq!(bytes, 862322688);
             let rejected = Preparation::parse(families, "822")?;
             assert!(rejected.admit(sizes()).is_err());
-            assert_eq!(Preparation { budget: bytes }.admit(sizes())?, bytes);
+            assert_eq!(Preparation::down(bytes).admit(sizes())?, bytes);
         }
         Ok(())
     }

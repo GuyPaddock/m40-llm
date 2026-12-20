@@ -110,7 +110,7 @@ fn dispatch_uses_only_selected_single_rows() -> Result<()> {
         crate::gguf::load_gguf(&path)?,
         std::fs::read(&path)?,
         -1,
-        Some(Preparation { budget: 823 << 20 }),
+        Some(Preparation::down(823 << 20)),
     )?;
     let layer = model.map_standard_layer(0)?;
     let head = model.map_lm_head()?.1;
@@ -355,6 +355,68 @@ fn joint_gate_up_preserves_native_order_and_guards() -> Result<()> {
         x[..32].fill(0.0);
         check_joint(&ctx, &pair, weights, &x, false)?;
     }
+    assert_eq!(CudaContext::total_device_bytes(), initial);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the pinned Qwen Q8_0 checkpoint and isolated M40"]
+fn joint_qwen_owns_and_executes_exact_pairs() -> Result<()> {
+    use crate::infer::LoadedModel;
+    use config::Joint;
+    let path = std::path::PathBuf::from(
+        std::env::var_os("M40LLM_Q8_GENERATION_MODEL").context("set Qwen GGUF")?,
+    );
+    let initial = CudaContext::total_device_bytes();
+    let bytes = 2_586_968_064usize;
+    let mut model = LoadedModel::load_with_preparation(
+        crate::gguf::load_gguf(&path)?,
+        std::fs::read(&path)?,
+        -1,
+        Some(Preparation {
+            joint: Joint::Only,
+            budget: bytes,
+        }),
+    )?;
+    let cache = &model.q8_execution;
+    let stats = cache.stats();
+    eprintln!("{stats:?}");
+    assert_eq!(stats.tensors, 36);
+    assert_eq!(stats.pairs, 36);
+    assert_eq!(stats.pair_bytes, 1_724_645_376);
+    assert_eq!(stats.resident_bytes, bytes);
+    assert_eq!(stats.largest_host_planes, 47_906_816);
+    assert_eq!(
+        CudaContext::total_device_bytes(),
+        initial + model.weights_len + bytes
+    );
+    for i in 0..36 {
+        let layer = model.map_standard_layer(i)?;
+        let (g, u) = (layer.w_gate.dptr, layer.w_up.dptr);
+        assert!(cache.lookup(&model, g, 2048, 11008)?.is_none());
+        assert!(cache.lookup(&model, u, 2048, 11008)?.is_none());
+        assert!(cache.pair(&model, u, g, 2048, 11008).is_err());
+        let other = model.map_standard_layer((i + 1) % 36)?.w_up.dptr;
+        assert!(cache.pair(&model, g, other, 2048, 11008).is_err());
+        assert!(cache.pair(&model, g, u, 2048, 11007).is_err());
+        let pair = cache
+            .pair(&model, g, u, 2048, 11008)?
+            .context("missing pair")?;
+        let x: Vec<f32> = (0..2048)
+            .map(|j| (((j + i) * 31 % 97) as f32 - 48.0) / 47.0)
+            .collect();
+        check_joint(&model.cuda, pair, [g, u], &x, false)?;
+    }
+    let layer = model.map_standard_layer(0)?;
+    model
+        .device_tensors
+        .get_mut("blk.0.ffn_up.weight")
+        .unwrap()
+        .nbytes -= 1;
+    assert!(cache
+        .pair(&model, layer.w_gate.dptr, layer.w_up.dptr, 2048, 11008)
+        .is_err());
+    drop(model);
     assert_eq!(CudaContext::total_device_bytes(), initial);
     Ok(())
 }
