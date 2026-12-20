@@ -82,6 +82,12 @@ int m40llm_gemm_f32xf16_gguf_f32(M40llmCudaContext* ctx, const void* d_A_f32, co
     (void)ctx; (void)d_A_f32; (void)d_B_f16; (void)d_C_f32; (void)M; (void)N; (void)K; return -1;
 }
 
+int m40llm_q8_joint(M40llmCudaContext* ctx, const float* x, const void* scales,
+    const void* words, float* gate, float* up, float* hidden, int n, int k) {
+    (void)ctx; (void)x; (void)scales; (void)words; (void)gate; (void)up;
+    (void)hidden; (void)n; (void)k; return -1;
+}
+
 int m40llm_q8_greedy_token(M40llmCudaContext* ctx, const float* logits, unsigned n, unsigned* token) {
     (void)ctx; (void)logits; (void)n; (void)token; return -1;
 }

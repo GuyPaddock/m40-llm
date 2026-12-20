@@ -224,3 +224,137 @@ fn device_greedy_respects_stable_softmax_ties() -> Result<()> {
     assert_eq!(sampler.sample_greedy(&[0.0, 1.0e-9])?, 1);
     Ok(())
 }
+
+fn check_joint(
+    ctx: &CudaContext,
+    pair: &device::DevicePair,
+    originals: [*const std::ffi::c_void; 2],
+    x: &[f32],
+    cancellation: bool,
+) -> Result<()> {
+    let n = pair.sources.gate.output;
+    let k = pair.sources.gate.input;
+    assert_eq!(x.len(), k);
+    let input = upload(ctx, x)?;
+    let poison = vec![0x7fc0_f00d_u32; n + 2];
+    let outputs = [
+        upload(ctx, &poison)?,
+        upload(ctx, &poison)?,
+        upload(ctx, &poison)?,
+    ];
+    let ptr = outputs
+        .each_ref()
+        .map(|v| v.as_mut_ptr().wrapping_byte_add(4));
+    let read = || -> Result<Vec<Vec<u32>>> {
+        outputs
+            .iter()
+            .map(|v| {
+                let mut bits = vec![0u32; n + 2];
+                unsafe {
+                    ctx.memcpy_d2h(bits.as_mut_ptr().cast(), v.as_ptr(), v.bytes())?;
+                }
+                assert_eq!([bits[0], bits[n + 1]], [poison[0]; 2]);
+                assert!(bits[1..=n].iter().all(|b| f32::from_bits(*b).is_finite()));
+                Ok(bits[1..=n].to_vec())
+            })
+            .collect()
+    };
+    // Both original weights cover n columns of k values. The native
+    // operations complete before reusing the guarded output buffers.
+    unsafe {
+        for i in 0..2 {
+            ctx.gemm_f32xq8_0_gguf_f32(
+                input.as_ptr(),
+                originals[i],
+                ptr[i],
+                1,
+                n as i32,
+                k as i32,
+            )?;
+        }
+        ctx.swiglu_f32(ptr[0], ptr[1], ptr[2], n)?;
+    }
+    let expected = read()?;
+    if cancellation {
+        assert_eq!(expected[0][0], 2.0f32.powi(-13).to_bits());
+        assert_eq!(expected[1][0], 1.0f32.to_bits());
+    }
+    for v in &outputs {
+        unsafe {
+            ctx.memcpy_h2d(v.as_mut_ptr(), poison.as_ptr().cast(), v.bytes())?;
+        }
+    }
+    unsafe {
+        pair.launch(ctx, input.as_ptr(), ptr)?;
+    }
+    ctx.synchronize_stream(CudaStream::Prefill)?;
+    for (name, (actual, reference)) in ["gate", "up", "swiglu"]
+        .into_iter()
+        .zip(read()?.iter().zip(&expected))
+    {
+        assert_eq!(
+            actual.iter().zip(reference).position(|(a, b)| a != b),
+            None,
+            "first differing {name} column for K={k}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated Tesla M40"]
+fn joint_gate_up_preserves_native_order_and_guards() -> Result<()> {
+    let initial = CudaContext::total_device_bytes();
+    let ctx = CudaContext::new_m40()?;
+    for k in [32usize, 2048, 4096] {
+        let n = 7;
+        let bytes = k / 32 * 34 * n;
+        let view = |byte_offset| DeviceTensorView {
+            dtype: GgmlDType::Q8_0,
+            shape: vec![k as u64, n as u64],
+            strides: vec![n, 1],
+            byte_offset,
+            nbytes: bytes,
+            dptr: std::ptr::null_mut(),
+        };
+        let key = pair::Pair::new(
+            Q8SourceIdentity::new([0; 32], "gate", &view(0))?,
+            Q8SourceIdentity::new([0; 32], "up", &view(bytes as u64))?,
+        )?;
+        let mut blob = vec![0u8; bytes * 2];
+        for (index, block) in blob.chunks_exact_mut(34).enumerate() {
+            let scale = [0u16, 0x1bff, 0x8000, 0x2107, 0xabc1][index % 5];
+            block[..2].copy_from_slice(&scale.to_le_bytes());
+            for (j, code) in block[2..].iter_mut().enumerate() {
+                *code = (j * 71 + index * 13) as u8;
+            }
+        }
+        for offset in [0, bytes] {
+            blob[offset..offset + k / 32 * 34].fill(0);
+            blob[offset..offset + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+        }
+        blob[2..34].fill(1);
+        blob[bytes + 2 + 17] = 1;
+        blob[2 + 17] = 0;
+        let host = key.pack(&blob)?;
+        let pair = device::DevicePair::upload(&ctx, key, &host)?;
+        let original = upload(&ctx, &blob)?;
+        let weights = [
+            original.as_ptr(),
+            original.as_ptr().wrapping_byte_add(bytes),
+        ];
+        let mut x = vec![0f32; k];
+        x[0] = 2048.0;
+        x[8] = -2048.0;
+        x[16] = 2.0f32.powi(-13);
+        x[17] = 1.0;
+        check_joint(&ctx, &pair, weights, &x, true)?;
+        for (i, a) in x.iter_mut().enumerate().skip(32) {
+            *a = ((i * 31 % 97) as f32 - 48.0) / 47.0;
+        }
+        x[..32].fill(0.0);
+        check_joint(&ctx, &pair, weights, &x, false)?;
+    }
+    assert_eq!(CudaContext::total_device_bytes(), initial);
+    Ok(())
+}

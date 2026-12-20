@@ -206,6 +206,17 @@ mod ffi {
             N: i32,
             K: i32,
         ) -> i32;
+        pub fn m40llm_q8_joint(
+            ctx: *mut M40llmCudaContext,
+            x: *const c_void,
+            scales: *const c_void,
+            words: *const c_void,
+            gate: *mut c_void,
+            up: *mut c_void,
+            hidden: *mut c_void,
+            n: i32,
+            k: i32,
+        ) -> i32;
         pub fn m40llm_q8_greedy_token(
             ctx: *mut M40llmCudaContext,
             logits: *const c_void,
@@ -1900,6 +1911,51 @@ impl CudaContext {
             let _ = (d_a_f32, d_b_f16, d_c_f32, m, n, k);
             Ok(())
         }
+    }
+
+    /// # Safety
+    /// Keep the input (k floats), three distinct output buffers (n floats
+    /// each) and device planes alive through completion on prefill.
+    #[cfg(feature = "cuda")]
+    pub(crate) unsafe fn q8_joint(
+        &self,
+        x: *const c_void,
+        scales: &DeviceBuffer,
+        words: &DeviceBuffer,
+        outputs: [*mut c_void; 3],
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            n > 0 && (32..=4096).contains(&k) && k.is_multiple_of(32),
+            "invalid joint shape"
+        );
+        let blocks = n
+            .checked_mul(k / 32)
+            .ok_or_else(|| anyhow!("joint Q8 extent overflow"))?;
+        anyhow::ensure!(
+            scales.belongs_to(self)
+                && words.belongs_to(self)
+                && Some(scales.bytes()) == blocks.checked_mul(4)
+                && Some(words.bytes()) == blocks.checked_mul(64),
+            "invalid joint Q8 planes"
+        );
+        let [gate, up, hidden] = outputs;
+        let _guard = self.inner.lock.lock().unwrap();
+        let rc = ffi::m40llm_q8_joint(
+            self.inner.raw.as_ptr(),
+            x,
+            scales.as_ptr(),
+            words.as_ptr(),
+            gate,
+            up,
+            hidden,
+            i32::try_from(n)?,
+            i32::try_from(k)?,
+        );
+        anyhow::ensure!(rc == 0, "m40llm_q8_joint failed: {rc}");
+        record_async_kernel("q8_joint");
+        Ok(())
     }
 
     /// # Safety
