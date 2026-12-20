@@ -3862,6 +3862,9 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
         __syncthreads();
         const float max_score = reduce[0];
 
+        // All warps must read the maximum before the denominator reuses reduce.
+        __syncthreads();
+
         float denom_part = 0.0f;
         for (uint32_t t = tid; t <= causal_end; t += blockDim.x) {
             denom_part += expf(scores[t] - max_score);
