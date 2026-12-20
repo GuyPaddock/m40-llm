@@ -57,6 +57,35 @@ For the native Q8 path the prefill stream waits for decode to finish
 producing the hidden vector. The host reads full FP32 logits after
 prefill synchronization.
 
+## Optional Q8 execution
+
+Use either switch alone or both with the standard Q8_0 Qwen path.
+Both are off by default. The [qualification](experiments/2026-12-11-maxwell-integration/prepared-q8/results.md)
+covers greedy single-request inference. Keep KV policy independent.
+
+* `M40LLM_Q8_EXECUTION_WEIGHTS=split` requests a second representation
+  at load time. The loader requires sm_52, NVCC, device weights and
+  valid Q8_0 down matrices for all layers. Use `off` or `0` to disable.
+  `M40LLM_Q8_EXECUTION_FAMILIES=down` selects only down. The default
+  `all` currently means the same. Vocabulary and mixed selections fail.
+  `M40LLM_Q8_EXECUTION_BUDGET_MB` defaults to 6144 MiB and covers
+  only the new planes. Qwen2.5-3B needs at least 823 MiB. Invalid
+  selections, failed uploads and insufficient budgets return errors.
+  Single rows reuse checked planes. Multirow operations and other
+  families retain native weights. The original GGUF remains resident.
+* `M40LLM_CUDA_GREEDY_ARGMAX=1` permits a four-byte token read after
+  prompt processing in ordinary generation. It requires top-k one, a
+  Q8_0 output head, no explicit temperature or top-p, and no logits
+  logging, comparison or tracing. A nonfinite value or earlier logit
+  within 0.00001 of the maximum requests the full host sampler. This
+  preserves stable ordering when rounded softmax probabilities tie.
+  The separate streaming and batched samplers remain unchanged.
+
+The GGUF constructor initializes the cache. CUDA callers constructing
+`LoadedModel` literals must add `q8_execution: Default::default()`.
+`CudaContext::memcpy_h2d` now waits for transfer completion. Callers
+must still finish any previous use of a destination before overwriting it.
+
 ## Current Limits
 
 - Batch size is still effectively one request for the optimized decode path.

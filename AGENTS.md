@@ -44,6 +44,14 @@ batched decode path before touching persistent decode or large-model fused-dequa
 - Update this file (`AGENTS.md`) as you complete high-level tasks. 
 
 ## Current Progress
+- Phase D qualified two independent Q8 opt-ins and repaired general
+  pageable upload completion. Preserve the synchronous transfer contract
+  for immediate readers on both nonblocking streams. See the
+  [prior evidence audit](docs/experiments/2026-12-11-maxwell-integration/prepared-q8/uploads.md).
+  New CUDA LoadedModel literals require q8_execution: Default::default().
+  Keep prepared vocabulary out of stable dispatch. Use the
+  [corrected results](docs/experiments/2026-12-11-maxwell-integration/prepared-q8/results.md)
+  as the new performance control.
 - Phase C qualified M40LLM_LONG_CONTEXT_ATTENTION=1 for dense head128
   last-token attention at 8,193 through 8,448 positions. Both complete
   traces matched the independent scalar oracle. Keep the default off

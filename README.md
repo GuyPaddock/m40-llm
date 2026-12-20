@@ -158,6 +158,15 @@ tied vocabulary projection and repeatable greedy output in both cache
 modes. Its short arithmetic prompt cannot establish long-context answer
 quality or serving throughput.
 
+Two [optional Q8 settings](docs/minimal_forward.md#optional-q8-execution)
+can be used independently. With `--top-k 1` and no explicit temperature
+or top-p, set `M40LLM_CUDA_GREEDY_ARGMAX=1` for guarded token readback.
+Set `M40LLM_Q8_EXECUTION_WEIGHTS=split` and
+`M40LLM_Q8_EXECUTION_FAMILIES=down` to prepare down projections.
+Allow an extra 823 MiB of GPU memory and about ten seconds of startup
+on the [tested checkpoint and host](docs/experiments/2026-12-11-maxwell-integration/prepared-q8/results.md).
+Both options default to off.
+
 For dense FP16 KV, `M40LLM_LONG_CONTEXT_ATTENTION=1` opts into an
 exact head128 kernel from 8,193 through 8,448 positions. The flag
 defaults to off. It does not change the cache format, context limit
