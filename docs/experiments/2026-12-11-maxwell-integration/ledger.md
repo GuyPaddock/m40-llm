@@ -57,6 +57,10 @@ at 412eb56f0fe2a598ef66e77d2190bc9ccf9090b4.
 | aefeb5c77eb9132ce18b60855a4fb9549aea3964 | Retain the Phase E qualification, exact state, regression counts and evidence archive. |
 | 097792435090291038d47c31b7f64dac12ca15d2 | Document joint-only loading, actual memory costs, flag dependencies and unchanged default dispatch. Published Phase E base for the independent verifier and HTTP studies. |
 | 200cda057b834a665058e547c71f97a9455f4f00 | Port the [packed prefill softmax repair](prefill-fairness/packed-parity.md) from 875f06417555d0c6d578ab5f58013474f007ac65 and its focused evidence from e61a16eeb3cb9c3daa151ad956694fd88448deb1. Both cuBLAS modes passed the repeated CPU-reference comparison. |
+| fc3dc0b4b0ad1b35e895431d0de4a3ac6fa64775 | Record which retained workloads used the affected packed prefill kernel and the scope of the previous checks. |
+| ffae25c76f58015cba01b85adb13defe67c695f8 | Request-owned scheduler clocks and opt-in generation counts from 9fc03d1a848027b2520961eba4eb421d5aa30420. Default response shape is unchanged. |
+| 4958e8ca1f766ce87084a87bb85198702c287182 | Carry forward the bounded dense scheduler from ce4aa13187a5f3cdec03aac9366df0c7be888775 and its lifecycle regressions. Leave the policy off by default. |
+| 39c23cd0c02a048792e7ea979942945ee6738076 | Port the completed KV setup from d81eec7a9244e21a70edce79f3b51059c13b2f6e, adapted from cca45db1aeed6abc9a2c6e67084d16162fd0670e. Final cumulative runtime and test revision. |
 
 ## Research dispositions
 
@@ -68,7 +72,20 @@ at 412eb56f0fe2a598ef66e77d2190bc9ccf9090b4.
 | f86221ce807e01719c194597ada78e29345a44d2 and 40807f2b9dbd0e431ed4b3b3f7b100700c979526 | Whole-target parity and twelve-task real-model continuations. Both CUDA builds matched ordinary execution. |
 | 5975fae51fbd2675324f20d8ab0b8b680491fd28 | [Verifier results](verification/results.md). Shared weights gained 1.54% over the fastest exact control, below the 5% admission gate. Retain the implementation on research and defer Phase G under its prerequisite. |
 | 875f06417555d0c6d578ab5f58013474f007ac65 | [Packed prefill correction](prefill-fairness/packed-parity.md). Identical head64 inputs diverged within packed batches on pinned main and the December control. The read-before-reuse barrier passed the repeated CPU-reference tests and real TinyLlama first-token groups. The scoped repair is independent of the fairness experiment. |
+| b07b687cd9d3c134a6d5170011b0ab680cd6e713 | [Dense fairness results](prefill-fairness/results.md). The 16-position policy passed the frozen overlap, latency, output and ownership gates. |
+| 2af3ad34d7bccd1b1ea02defc886b2b84d329e32 | [KV first-append qualification](prefill-fairness/kv-initialization.md). Reproduced the constructor ordering defect on pinned main, then verified first-append and lifecycle cases on both cuBLAS builds. |
 
 The verifier source stays on `research/1211-verification`. The
 workspace at `integration-1211/f/source.bundle` retains its commits
 with the Phase E integration base as the bundle prerequisite.
+
+## Qualified research refs on origin
+
+| Branch | Verified head |
+| --- | --- |
+| `research/1211-long-context` | `ea2713f3a9f1850a5a5755c9d294707604d937c8` |
+| `research/1211-q8-preparation` | `dca4948104aaea0c307e8a731c9ed799fe81fb04` |
+| `research/1211-q8-compound` | `c8afd7078a13754a12a8140bc2b03a43ab0e9ace` |
+| `research/1211-prefill-fairness` | `b07b687cd9d3c134a6d5170011b0ab680cd6e713` |
+| `research/1211-packed-prefill-parity` | `e61a16eeb3cb9c3daa151ad956694fd88448deb1` |
+| `research/1211-kv-initialization` | `2af3ad34d7bccd1b1ea02defc886b2b84d329e32` |

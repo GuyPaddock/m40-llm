@@ -2,10 +2,13 @@
 
 The integration branch starts at fc67a2f705208a8e0515852b39ab11763c081657.
 The [November dependency study](https://github.com/GuyPaddock/m40-llm/blob/412eb56f0fe2a598ef66e77d2190bc9ccf9090b4/docs/experiments/2026-11-21-main-dependencies/README.md)
-provides the original evidence. The December plan in the parent workspace
-is `m40-llm-integration-plan-2026-12-11.md`. All commit boundaries are
+provides the original evidence. The [approved December plan](plan.md)
+is archived from the parent workspace. All commit boundaries are
 tentative. Keep actual changes atomic, preserve attribution, and requalify
 the cumulative implementation after each passing stage.
+
+The [final qualification](final/README.md) records the M40 regression
+matrix, matched current-main and Phase E comparisons, and raw evidence.
 
 ## Dependencies and decisions
 
@@ -18,7 +21,7 @@ the cumulative implementation after each passing stage.
 | E | B and validated D ownership | [Joint-only Q8 FFN](compound-q8/results.md) opt-in. Reject duplicate storage and packed attention. |
 | F | B and required validated D/E internals | [Exact verifier parity passed](verification/results.md). The target missed the 5% gate and stays on research. |
 | G | F clears correctness and verification latency | Deferred. The complete-target prerequisite failed. |
-| H | A for F16, B plus separate scheduler coverage for head128 | Independent dense HTTP fairness, regardless of verifier outcome |
+| H | A for F16, B plus separate scheduler coverage for head128 | [Dense buffered fairness](prefill-fairness/results.md) passes as a default-off opt-in. |
 
 Keep experiments on separate research/1211-* branches. Port passing changes
 individually, with their tests. Document failures with links to retained
@@ -28,6 +31,9 @@ in the project diary, dependencies in the knowledge graph and results in
 drawers. Verify all three after each phase.
 
 See [qualified runtime controls](runtime-selection.md) for flags, supported paths and memory costs.
+The [packed prefill](prefill-fairness/packed-parity.md) and
+[cache initialization](prefill-fairness/kv-initialization.md) fixes
+address independent correctness defects reproduced on `main`.
 
 ## Foundation evidence
 

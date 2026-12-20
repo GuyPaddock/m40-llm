@@ -44,6 +44,18 @@ batched decode path before touching persistent decode or large-model fused-dequa
 - Update this file (`AGENTS.md`) as you complete high-level tasks. 
 
 ## Current Progress
+- The final Maxwell integration passed the host and four CUDA matrices,
+  configured TinyLlama retrieval, Gemma 4 controls and all seven matched
+  serving comparisons. Keep the original default cache policy. Use the
+  [final evidence and replay](docs/experiments/2026-12-11-maxwell-integration/final/README.md).
+- Phase H qualified bounded dense buffered prefill with its flag off by
+  default. Keep partial prompts out of whole-prefix packing. The worst
+  short-client stall fell while median token gap and medium TTFT rose.
+  See the [fairness study](docs/experiments/2026-12-11-maxwell-integration/prefill-fairness/results.md).
+- Dense and compressed KV constructors drain setup before returning
+  buffers to nonblocking streams. The first-append failure reproduced on
+  pinned `main`, and the historical repair passed both cuBLAS modes.
+  See the [initialization evidence](docs/experiments/2026-12-11-maxwell-integration/prefill-fairness/kv-initialization.md).
 - The existing packed prefill attention now separates the shared
   softmax maximum read from denominator scratch reuse. Both head
   widths passed the multiwarp regression. Preserve the dispatch
