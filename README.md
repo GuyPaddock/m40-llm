@@ -167,6 +167,13 @@ Allow an extra 823 MiB of GPU memory and about ten seconds of startup
 on the [tested checkpoint and host](docs/experiments/2026-12-11-maxwell-integration/prepared-q8/results.md).
 Both options default to off.
 
+To use the [joint FFN](docs/experiments/2026-12-11-maxwell-integration/compound-q8/results.md)
+with prepared down, also set `M40LLM_Q8_FFN_KERNEL=joint-shared-scales-128`
+and allow a total preparation budget of at least 2,468 MiB. In the
+single-request M40 comparison with guarded readback, throughput rose
+from 9.15 to 11.31 tokens/s and sampled peak GPU memory rose from
+4,933 to 6,580 MiB. Omit the kernel setting for the original behavior.
+
 For dense FP16 KV, `M40LLM_LONG_CONTEXT_ATTENTION=1` opts into an
 exact head128 kernel from 8,193 through 8,448 positions. The flag
 defaults to off. It does not change the cache format, context limit

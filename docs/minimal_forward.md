@@ -59,8 +59,8 @@ prefill synchronization.
 
 ## Optional Q8 execution
 
-Use either switch alone or both with the standard Q8_0 Qwen path.
-Both are off by default. The [qualification](experiments/2026-12-11-maxwell-integration/prepared-q8/results.md)
+Preparation and guarded token readback are independent. Joint FFN
+requires preparation. All three default to off. The [qualification](experiments/2026-12-11-maxwell-integration/prepared-q8/results.md)
 covers greedy single-request inference. Keep KV policy independent.
 
 * `M40LLM_Q8_EXECUTION_WEIGHTS=split` requests a second representation
@@ -69,10 +69,25 @@ covers greedy single-request inference. Keep KV policy independent.
   `M40LLM_Q8_EXECUTION_FAMILIES=down` selects only down. The default
   `all` currently means the same. Vocabulary and mixed selections fail.
   `M40LLM_Q8_EXECUTION_BUDGET_MB` defaults to 6144 MiB and covers
-  only the new planes. Qwen2.5-3B needs at least 823 MiB. Invalid
+  only the new planes. Qwen2.5-3B needs 823 MiB for down alone. Invalid
   selections, failed uploads and insufficient budgets return errors.
-  Single rows reuse checked planes. Multirow operations and other
-  families retain native weights. The original GGUF remains resident.
+  Single rows reuse checked planes. Multirow operations and
+  unselected families retain native weights. The original GGUF
+  remains resident.
+* With split preparation, set `M40LLM_Q8_FFN_KERNEL=joint-shared-scales-128`
+  for the [joint FFN](experiments/2026-12-11-maxwell-integration/compound-q8/results.md).
+  The default kernel is `native`. Only the joint kernel accepts
+  `M40LLM_Q8_FFN_OWNERSHIP=joint-only`, which can also be omitted.
+  The research setting `retain-split` fails admission. Allow at least
+  2,468 MiB of total plane budget, plus the original weights, KV,
+  workspace and allocator overhead. The loader checks the Qwen2
+  architecture with 36 layers, width 2,048, FFN width 11,008, 16 query
+  and two KV heads of width 128, and Q8_0 gate/up/down matrices.
+  Ordinary single-row forward combines gate, up and SwiGLU on the
+  prefill stream. Graph and batched paths keep their previous dispatch.
+  The CUDA `Q8ExecutionStats` fields `pairs` and `pair_bytes` count
+  joint pairs separately from split tensors. `resident_bytes` includes
+  both. Use `..Default::default()` for new fields in struct literals.
 * `M40LLM_CUDA_GREEDY_ARGMAX=1` permits a four-byte token read after
   prompt processing in ordinary generation. It requires top-k one, a
   Q8_0 output head, no explicit temperature or top-p, and no logits
