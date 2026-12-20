@@ -237,11 +237,11 @@ fn qwen_dense_request() -> Result<()> {
     }
     assert_eq!(decode.processed_len(), processed);
     drop(decode);
-    let launches = m40_llm::profile::snapshot()
-        .by_op
-        .get("q8_split_row")
-        .map_or(0, |c| c.launches);
+    let ops = m40_llm::profile::snapshot().by_op;
+    let launches = ops.get("q8_split_row").map_or(0, |c| c.launches);
     eprintln!("{}", json!({"kind":"dispatch","split":launches}));
+    let joint = ops.get("q8_joint").map_or(0, |c| c.launches);
+    eprintln!("{}", json!({"kind":"compound","joint":joint}));
     let text = decode_generated_text(&tokenizer, &ids, expected.len())?;
     let elapsed = start.elapsed().as_secs_f64();
     expired |= elapsed > 3600.0;

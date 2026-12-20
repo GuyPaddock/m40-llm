@@ -43,10 +43,18 @@ fn greedy_readback_preserves_prompt_sampling_and_stop() -> Result<()> {
             let out = generate_text(&model, options)?;
             let ops = profile::snapshot().by_op;
             let launches = ops.get("q8_greedy_token").map_or(0, |o| o.launches);
+            let joint = ops.get("q8_joint").map_or(0, |o| o.launches);
+            if model.q8_execution.stats().pairs != 0 {
+                let down = ops.get("q8_split_row").map_or(0, |o| o.launches);
+                assert!(joint >= 36);
+                assert_eq!(joint, down);
+            } else {
+                assert_eq!(joint, 0);
+            }
             let d2h = ops.values().map(|o| o.d2h_bytes).sum::<u64>();
             assert_eq!(out.generated_logit_trace.is_some(), trace);
             eprintln!(
-                "mode={:?} enable={enable} trace={trace} launches={launches} d2h={d2h} ids={:?}",
+                "mode={:?} enable={enable} trace={trace} launches={launches} d2h={d2h} joint={joint} ids={:?}",
                 config.mode, out.token_ids
             );
             Ok((out, launches, d2h))
