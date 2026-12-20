@@ -554,19 +554,36 @@ impl LoadedModel {
                         CudaStream::Decode,
                         "ffn_norm_to_mlp_gate_up",
                     )?;
-                    self.mlp_gates_f32xf16_gguf_f32_async(
-                        ws.d_x1n,
-                        1,
-                        d_model,
+                    let joint = self.q8_execution.pair(
+                        self,
                         d_w_gate_f16,
                         d_w_up_f16,
+                        d_model,
                         hidden_dim,
-                        ws.dgate,
-                        ws.dup,
                     )?;
+                    if let Some(pair) = joint {
+                        // All three outputs are workspace-owned through the down
+                        // projection. Both kernels run on the prefill stream.
+                        pair.launch(&self.cuda, ws.d_x1n, [ws.dgate, ws.dup, ws.dhid])?;
+                    } else {
+                        self.mlp_gates_f32xf16_gguf_f32_async(
+                            ws.d_x1n,
+                            1,
+                            d_model,
+                            d_w_gate_f16,
+                            d_w_up_f16,
+                            hidden_dim,
+                            ws.dgate,
+                            ws.dup,
+                        )?;
+                    }
                     log_profiled_op(
                         &label,
-                        "mlp_gate_up",
+                        if joint.is_some() {
+                            "joint_gate_up_swiglu"
+                        } else {
+                            "mlp_gate_up"
+                        },
                         profile_before.as_ref(),
                         op_start.elapsed(),
                     );
@@ -581,26 +598,28 @@ impl LoadedModel {
                         hidden_dim as usize,
                     )?;
 
-                    // hidden = SiLU(gate) * up, where SiLU(x) = x * sigmoid(x).
-                    let profile_before = profile::snapshot_if_enabled();
-                    let op_start = std::time::Instant::now();
-                    self.cuda.stream_wait_for_stream(
-                        CudaStream::Decode,
-                        CudaStream::Prefill,
-                        "mlp_gate_up_to_swiglu",
-                    )?;
-                    self.cuda.swiglu_f32_async(
-                        ws.dgate as *const c_void,
-                        ws.dup as *const c_void,
-                        ws.dhid,
-                        hidden_dim as usize,
-                    )?;
-                    log_profiled_op(
-                        &label,
-                        "swiglu",
-                        profile_before.as_ref(),
-                        op_start.elapsed(),
-                    );
+                    if joint.is_none() {
+                        // hidden = SiLU(gate) * up, where SiLU(x) = x * sigmoid(x).
+                        let profile_before = profile::snapshot_if_enabled();
+                        let op_start = std::time::Instant::now();
+                        self.cuda.stream_wait_for_stream(
+                            CudaStream::Decode,
+                            CudaStream::Prefill,
+                            "mlp_gate_up_to_swiglu",
+                        )?;
+                        self.cuda.swiglu_f32_async(
+                            ws.dgate as *const c_void,
+                            ws.dup as *const c_void,
+                            ws.dhid,
+                            hidden_dim as usize,
+                        )?;
+                        log_profiled_op(
+                            &label,
+                            "swiglu",
+                            profile_before.as_ref(),
+                            op_start.elapsed(),
+                        );
+                    }
                     self.debug_log_device_f32_finiteness(
                         &format!("{label}.swiglu"),
                         ws.dhid as *const c_void,
@@ -610,11 +629,13 @@ impl LoadedModel {
                     // Down projection
                     let profile_before = profile::snapshot_if_enabled();
                     let op_start = std::time::Instant::now();
-                    self.cuda.stream_wait_for_stream(
-                        CudaStream::Prefill,
-                        CudaStream::Decode,
-                        "swiglu_to_mlp_down",
-                    )?;
+                    if joint.is_none() {
+                        self.cuda.stream_wait_for_stream(
+                            CudaStream::Prefill,
+                            CudaStream::Decode,
+                            "swiglu_to_mlp_down",
+                        )?;
+                    }
                     self.mlp_down_proj_f32xf16_gguf_f32_async(
                         ws.dhid as *const c_void,
                         1,

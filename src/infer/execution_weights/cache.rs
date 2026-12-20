@@ -1,5 +1,7 @@
 //! Build the complete selection before allocating any execution planes.
-use super::device::DeviceQ8ExecutionWeight;
+use super::config::Joint;
+use super::device::{DevicePair, DeviceQ8ExecutionWeight};
+use super::pair::Pair;
 use super::{HostQ8ExecutionWeight, Preparation, Q8SourceIdentity};
 use crate::cuda::CudaContext;
 use crate::infer::{DeviceTensorView, LoadedModel};
@@ -11,6 +13,8 @@ use std::time::Instant;
 #[derive(Debug, Default, serde::Serialize)]
 pub struct Q8ExecutionStats {
     pub tensors: usize,
+    pub pairs: usize,
+    pub pair_bytes: usize,
     pub original_bytes: usize,
     pub resident_bytes: usize,
     pub largest_host_planes: usize,
@@ -24,6 +28,9 @@ pub struct Q8ExecutionStats {
 #[derive(Debug, Default)]
 pub struct Q8ExecutionCache {
     weights: HashMap<usize, DeviceQ8ExecutionWeight>,
+    // Ownership control only. Never expose these copies to fallback GEMV.
+    _retained: Vec<DeviceQ8ExecutionWeight>,
+    pairs: HashMap<usize, (usize, DevicePair)>,
     stats: Q8ExecutionStats,
 }
 
@@ -62,7 +69,9 @@ impl Q8ExecutionCache {
         );
         let mut addresses = HashSet::new();
         let mut plan = Vec::new();
-        let mut select = |view: &DeviceTensorView| -> Result<()> {
+        let mut joint = Vec::new();
+        let mut duplicates = Vec::new();
+        let mut select = |view: &DeviceTensorView| -> Result<_> {
             let mut matches = model
                 .device_tensors
                 .iter()
@@ -76,20 +85,52 @@ impl Q8ExecutionCache {
                 source == Q8SourceIdentity::new(sha, name, view)?,
                 "Q8 source mismatch for {name}"
             );
-            plan.push((ptr, source));
-            Ok(())
+            Ok((ptr, source))
         };
-        for i in 0..model.model_config.block_count as usize {
-            select(&model.map_standard_layer(i)?.w_down)?;
+        if config.joint != Joint::Native {
+            let c = &model.model_config;
+            ensure!(
+                c.architecture == "qwen2"
+                    && c.block_count == 36
+                    && c.embedding_length == 2048
+                    && c.feed_forward_length == 11008
+                    && c.attention_head_count == 16
+                    && c.attention_head_count_kv == 2
+                    && c.attention_key_length == 128,
+                "experimental Q8 FFN requires Qwen2.5-3B geometry"
+            );
         }
-        let total = config.admit(plan.iter().map(|(_, s)| s.resident_bytes()))?;
+        for i in 0..model.model_config.block_count as usize {
+            let layer = model.map_standard_layer(i)?;
+            plan.push(select(&layer.w_down)?);
+            if config.joint != Joint::Native {
+                ensure!(
+                    (layer.d_model, layer.hidden_dim) == (2048, 11008),
+                    "unexpected Q8 FFN shape"
+                );
+                let gate = select(&layer.w_gate)?;
+                let up = select(&layer.w_up)?;
+                if config.joint == Joint::RetainSplit {
+                    duplicates.extend([gate.clone(), up.clone()]);
+                }
+                joint.push((gate.0, up.0, Pair::new(gate.1, up.1)?));
+            }
+        }
+        let total = config.admit(
+            plan.iter()
+                .chain(&duplicates)
+                .map(|(_, s)| s.resident_bytes())
+                .chain(joint.iter().map(|(_, _, pair)| pair.bytes)),
+        )?;
         let mut stats = Q8ExecutionStats {
-            tensors: plan.len(),
+            tensors: plan.len() + duplicates.len(),
             original_bytes: model.weights_len,
             ..Default::default()
         };
         let mut weights = HashMap::with_capacity(plan.len());
-        for (ptr, source) in plan {
+        let mut retained = Vec::with_capacity(duplicates.len());
+        let selected = plan.len();
+        for (index, (ptr, source)) in plan.into_iter().chain(duplicates).enumerate() {
             let start = Instant::now();
             let host = source.pack(&model.host_weights)?;
             stats.pack_seconds += start.elapsed().as_secs_f64();
@@ -105,13 +146,34 @@ impl Q8ExecutionCache {
                 source.name
             );
             stats.resident_bytes += weight.resident_bytes();
-            weights.insert(ptr, weight);
+            if index < selected {
+                weights.insert(ptr, weight);
+            } else {
+                retained.push(weight);
+            }
         }
+        let mut pairs = HashMap::with_capacity(joint.len());
+        for (gate, up, pair) in joint {
+            let start = Instant::now();
+            let host = pair.pack(&model.host_weights)?;
+            stats.pack_seconds += start.elapsed().as_secs_f64();
+            stats.largest_host_planes = stats.largest_host_planes.max(pair.bytes);
+            let device = DevicePair::upload(&model.cuda, pair, &host)?;
+            stats.pair_bytes += device.resident_bytes();
+            stats.resident_bytes += device.resident_bytes();
+            pairs.insert(gate, (up, device));
+        }
+        stats.pairs = pairs.len();
         ensure!(
             stats.resident_bytes == total,
             "prepared Q8 allocation differs from plan"
         );
-        Ok(Self { weights, stats })
+        Ok(Self {
+            weights,
+            pairs,
+            stats,
+            _retained: retained,
+        })
     }
 }
 
@@ -122,6 +184,58 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    #[ignore = "requires the pinned Qwen Q8_0 checkpoint and isolated M40"]
+    fn joint_rejects_bad_plans_before_upload_and_drops_partial_owners() -> Result<()> {
+        let path =
+            PathBuf::from(std::env::var_os("M40LLM_Q8_GENERATION_MODEL").context("set Qwen GGUF")?);
+        let initial = CudaContext::total_device_bytes();
+        let mut model =
+            LoadedModel::load_with_preparation(load_gguf(&path)?, std::fs::read(&path)?, -1, None)?;
+        for (joint, bytes) in [
+            (Joint::Only, 2_586_968_064usize),
+            (Joint::RetainSplit, 4_311_613_440),
+        ] {
+            let mut config = Preparation {
+                joint,
+                budget: bytes - 1,
+            };
+            let err =
+                Q8ExecutionCache::build(&model, config, [0; 32], |_, _| panic!("over budget"))
+                    .unwrap_err();
+            assert!(err.to_string().contains(&format!("needs {bytes} bytes")));
+            config.budget = bytes;
+            model.model_config.attention_head_count_kv = 4;
+            let err = Q8ExecutionCache::build(&model, config, [0; 32], |_, _| {
+                panic!("unsupported geometry")
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("geometry"));
+            model.model_config.attention_head_count_kv = 2;
+            let mut calls = 0;
+            let err = Q8ExecutionCache::build(&model, config, [0; 32], |ctx, host| {
+                calls += 1;
+                if calls == 2 {
+                    assert_eq!(
+                        CudaContext::total_device_bytes(),
+                        initial + model.weights_len + 23_953_408
+                    );
+                    anyhow::bail!("interrupted upload");
+                }
+                DeviceQ8ExecutionWeight::upload(ctx, host)
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), "interrupted upload");
+            assert_eq!(
+                CudaContext::total_device_bytes(),
+                initial + model.weights_len
+            );
+        }
+        drop(model);
+        assert_eq!(CudaContext::total_device_bytes(), initial);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires the pinned Qwen2.5-3B Q8_0 model on an isolated M40"]
     fn qwen_preparation_owns_only_admitted_tensors() -> Result<()> {
         let path =
@@ -129,13 +243,13 @@ mod tests {
         let load = |config| {
             LoadedModel::load_with_preparation(load_gguf(&path)?, std::fs::read(&path)?, -1, config)
         };
-        let down = Preparation { budget: 823 << 20 };
+        let down = Preparation::down(823 << 20);
         let initial = CudaContext::total_device_bytes();
         let mut native = load(None)?;
         assert!(native.q8_execution.weights.is_empty());
         let original = native.weights_len;
         assert_eq!(CudaContext::total_device_bytes(), initial + original);
-        let insufficient = Preparation { budget: 822 << 20 };
+        let insufficient = Preparation::down(822 << 20);
         let err = Q8ExecutionCache::build(&native, insufficient, [0; 32], |_, _| {
             panic!("over-budget upload")
         })
@@ -213,6 +327,40 @@ mod tests {
 }
 
 impl Q8ExecutionCache {
+    pub(in crate::infer) fn pair(
+        &self,
+        model: &LoadedModel,
+        gate: *const std::ffi::c_void,
+        up: *const std::ffi::c_void,
+        k: i32,
+        n: i32,
+    ) -> Result<Option<&DevicePair>> {
+        if self.pairs.is_empty() {
+            return Ok(None);
+        }
+        let (expected_up, device) = self
+            .pairs
+            .get(&(gate as usize))
+            .context("unknown prepared gate")?;
+        ensure!(*expected_up == up as usize, "mismatched prepared up");
+        for (source, ptr) in [(&device.sources.gate, gate), (&device.sources.up, up)] {
+            let view = model
+                .device_tensor(&source.name)
+                .context("prepared pair source removed")?;
+            ensure!(
+                source.input == k as usize
+                    && source.output == n as usize
+                    && model.tensor_device_ptr(&source.name, view)? == ptr
+                    && source.offset as u64 == view.byte_offset
+                    && source.bytes == view.nbytes
+                    && view.strides == [source.output, 1]
+                    && view.shape == [source.input as u64, source.output as u64]
+                    && view.dtype == crate::gguf::GgmlDType::Q8_0,
+                "stale prepared pair identity"
+            );
+        }
+        Ok(Some(device))
+    }
     /// Recheck the selected model view before handing device planes to
     /// the single-row kernel. Native GEMV owns all unselected weights.
     pub(in crate::infer) fn lookup(
