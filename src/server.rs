@@ -33,7 +33,20 @@ use axum::http::{header::CONTENT_TYPE, HeaderName, HeaderValue, StatusCode};
 use tower_http::{cors::CorsLayer, set_header::SetResponseHeaderLayer};
 
 #[cfg(feature = "cuda")]
-type SchedulerResult = std::result::Result<GenerateResponse, String>;
+mod scheduler_metrics;
+#[cfg(feature = "cuda")]
+use scheduler_metrics::{SampleClock, SchedulerMetrics};
+
+#[cfg(feature = "cuda")]
+type SchedulerResult = std::result::Result<SchedulerResponse, String>;
+
+#[cfg(feature = "cuda")]
+#[derive(serde::Serialize)]
+struct SchedulerResponse {
+    output: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metrics: Option<SchedulerMetrics>,
+}
 
 #[cfg(feature = "cuda")]
 #[derive(Clone)]
@@ -183,7 +196,7 @@ fn log_top_logits(logits: &[f32], k: usize) {
 async fn scheduler_generate(
     state: Arc<AppState>,
     req: GenerateRequest,
-) -> std::result::Result<GenerateResponse, (StatusCode, Json<ErrorResponse>)> {
+) -> std::result::Result<SchedulerResponse, (StatusCode, Json<ErrorResponse>)> {
     let handle = state
         .decode_scheduler
         .get_or_init(|| async { DecodeSchedulerHandle::start(state.clone()) })
@@ -211,6 +224,8 @@ struct DecodeSchedulerRequest {
     stopping: StoppingCriteria,
     tokenizer: Tokenizer,
     respond_to: Option<tokio::sync::oneshot::Sender<SchedulerResult>>,
+    capture_metrics: bool,
+    sample_clock: Option<SampleClock>,
 }
 
 #[cfg(feature = "cuda")]
@@ -233,6 +248,11 @@ impl DecodeSchedulerRequest {
         request_id: crate::decode_batch::DecodeRequestId,
         req: GenerateRequest,
     ) -> Result<Self> {
+        let sample_clock = (std::env::var("M40LLM_RESEARCH_TOKEN_TIMINGS").as_deref() == Ok("1"))
+            .then(SampleClock::new)
+            .transpose()?;
+        let capture_metrics = sample_clock.is_some()
+            || std::env::var("M40LLM_RESEARCH_GENERATION_METRICS").as_deref() == Ok("1");
         let sequence_lease = lease_decode_sequence(state).map_err(|(_, Json(err))| {
             anyhow::anyhow!("decode sequence lease failed: {}", err.error)
         })?;
@@ -286,6 +306,8 @@ impl DecodeSchedulerRequest {
             stopping,
             tokenizer,
             respond_to: None,
+            capture_metrics,
+            sample_clock,
         })
     }
 
@@ -311,6 +333,9 @@ impl DecodeSchedulerRequest {
         let next = self.sampler.sample(&logits)? as u32;
         self.ids.push(next);
         self.generated.push(next);
+        if let Some(clock) = &mut self.sample_clock {
+            clock.record();
+        }
         if std::env::var("M40LLM_DECODE_LOG").ok().as_deref() == Some("1") {
             let text = self
                 .tokenizer
@@ -386,6 +411,9 @@ impl DecodeSchedulerRequest {
         let next = self.sampler.sample(&logits)? as u32;
         self.ids.push(next);
         self.generated.push(next);
+        if let Some(clock) = &mut self.sample_clock {
+            clock.record();
+        }
         if std::env::var("M40LLM_DECODE_LOG").ok().as_deref() == Some("1") {
             let text = self
                 .tokenizer
@@ -416,6 +444,9 @@ impl DecodeSchedulerRequest {
         let next = self.sampler.sample(&logits)? as u32;
         self.ids.push(next);
         self.generated.push(next);
+        if let Some(clock) = &mut self.sample_clock {
+            clock.record();
+        }
         if std::env::var("M40LLM_DECODE_LOG").ok().as_deref() == Some("1") {
             let text = self
                 .tokenizer
@@ -436,7 +467,17 @@ impl DecodeSchedulerRequest {
     fn send_complete(mut self) {
         let result = decode_generated_text(&self.tokenizer, &self.ids, self.prompt_token_len)
             .map(|text| sanitize_output(&text))
-            .map(|output| GenerateResponse { output })
+            .map(|output| SchedulerResponse {
+                output,
+                metrics: self.capture_metrics.then(|| {
+                    SchedulerMetrics::finish(
+                        self.prompt_token_len,
+                        &self.generated,
+                        &self.stopping,
+                        self.sample_clock.take(),
+                    )
+                }),
+            })
             .map_err(|err| err.to_string());
         self.send_result(result);
     }
