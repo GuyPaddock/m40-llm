@@ -21,24 +21,10 @@ impl DeviceQ8ExecutionWeight {
     fn upload_with(
         ctx: &CudaContext,
         host: &HostQ8ExecutionWeight,
-        mut allocate: impl FnMut(&CudaContext, usize, &str) -> Result<DeviceBuffer>,
+        allocate: impl FnMut(&CudaContext, usize, &str) -> Result<DeviceBuffer>,
     ) -> Result<Self> {
-        let mut plane = |bytes: &[u8], name: &str| -> Result<DeviceBuffer> {
-            let tag = format!("q8_execution:{}:{name}", host.source.name);
-            let owner = allocate(ctx, bytes.len(), &tag)?;
-            ensure!(
-                owner.bytes() == bytes.len() && owner.belongs_to(ctx),
-                "invalid allocation for {tag}"
-            );
-            // Synchronous setup. The buffer owns exactly bytes.len() bytes
-            // on this context and drops immediately on a failed transfer.
-            unsafe {
-                ctx.memcpy_h2d(owner.as_mut_ptr(), bytes.as_ptr().cast(), bytes.len())?;
-            }
-            Ok(owner)
-        };
-        let scales = plane(&host.scales, "scales")?;
-        let values = plane(&host.values, "values")?;
+        let (scales, values) =
+            upload_planes(ctx, &host.source.name, &host.scales, &host.values, allocate)?;
         Ok(Self {
             source: host.source.clone(),
             scales,
@@ -134,6 +120,86 @@ impl DeviceQ8ExecutionWeight {
             self.source.output as i32,
             self.source.input as i32,
             sync,
+        )
+    }
+}
+
+fn upload_planes(
+    ctx: &CudaContext,
+    source_name: &str,
+    scales: &[u8],
+    values: &[u8],
+    mut allocate: impl FnMut(&CudaContext, usize, &str) -> Result<DeviceBuffer>,
+) -> Result<(DeviceBuffer, DeviceBuffer)> {
+    let mut plane = |bytes: &[u8], name: &str| -> Result<DeviceBuffer> {
+        let tag = format!("q8_execution:{}:{name}", source_name);
+        let owner = allocate(ctx, bytes.len(), &tag)?;
+        ensure!(
+            owner.bytes() == bytes.len() && owner.belongs_to(ctx),
+            "invalid allocation for {tag}"
+        );
+        // Synchronous setup. The buffer owns exactly bytes.len() bytes
+        // on this context and drops immediately on a failed transfer.
+        unsafe {
+            ctx.memcpy_h2d(owner.as_mut_ptr(), bytes.as_ptr().cast(), bytes.len())?;
+        }
+        Ok(owner)
+    };
+    let scales = plane(scales, "scales")?;
+    let values = plane(values, "values")?;
+    Ok((scales, values))
+}
+
+#[derive(Debug)]
+pub(in crate::infer) struct DevicePair {
+    pub(super) sources: super::pair::Pair,
+    scales: DeviceBuffer,
+    values: DeviceBuffer,
+}
+
+impl DevicePair {
+    pub(super) fn upload(
+        ctx: &CudaContext,
+        sources: super::pair::Pair,
+        host: &super::pair::HostPair,
+    ) -> Result<Self> {
+        let (scales, values) = upload_planes(
+            ctx,
+            &format!("joint:{}", sources.gate.name),
+            &host.scales,
+            &host.values,
+            DeviceBuffer::new_tagged,
+        )?;
+        ensure!(
+            scales.bytes() + values.bytes() == sources.bytes,
+            "joint Q8 size mismatch"
+        );
+        Ok(Self {
+            sources,
+            scales,
+            values,
+        })
+    }
+    pub(super) fn resident_bytes(&self) -> usize {
+        self.scales.bytes() + self.values.bytes()
+    }
+
+    /// # Safety
+    /// The input, gate, up and hidden buffers have the checked matrix
+    /// dimensions, do not overlap and stay allocated through prefill sync.
+    pub(in crate::infer) unsafe fn launch(
+        &self,
+        ctx: &CudaContext,
+        x: *const std::ffi::c_void,
+        outputs: [*mut std::ffi::c_void; 3],
+    ) -> Result<()> {
+        ctx.q8_joint(
+            x,
+            &self.scales,
+            &self.values,
+            outputs,
+            self.sources.gate.output,
+            self.sources.gate.input,
         )
     }
 }
