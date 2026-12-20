@@ -56,3 +56,17 @@ at 412eb56f0fe2a598ef66e77d2190bc9ccf9090b4.
 | 3e5b850f3bbcad3c66dc305301206b6731b0294c | Cumulative qualification using c4f2a3fb1412aa7226aabd1066488f4756821f4f and c8afd7078a13754a12a8140bc2b03a43ab0e9ace. |
 | aefeb5c77eb9132ce18b60855a4fb9549aea3964 | Retain the Phase E qualification, exact state, regression counts and evidence archive. |
 | 097792435090291038d47c31b7f64dac12ca15d2 | Document joint-only loading, actual memory costs, flag dependencies and unchanged default dispatch. Published Phase E base for the independent verifier and HTTP studies. |
+
+## Research dispositions
+
+| Research revision | Scope and disposition |
+| --- | --- |
+| 934b391b7f1bb5079316dbe04aeaef775da3f384 and 7ec5418adb70bfa320ba02fa4f04dbd831131e4d | Dense KV transactions and rollback, scoped to the isolated verification feature. The six exact fixtures passed in both CUDA builds. |
+| 5998546c3677c0afc633d59d59c90a231985bdb7 and 8ae05d4739d57df8eb563327f6f7c2ab70813118 | Four-row joint gate/up and layer-major direct verification on the qualified Qwen geometry. |
+| db6df6f9c7472bfc11895a98f0f26847d5f44baf and 6e24a09ae0b57030bee75f3baa9b0fa649f48841 | Two down projection schedules and the six-control operator matrix. |
+| f86221ce807e01719c194597ada78e29345a44d2 and 40807f2b9dbd0e431ed4b3b3f7b100700c979526 | Whole-target parity and twelve-task real-model continuations. Both CUDA builds matched ordinary execution. |
+| 5975fae51fbd2675324f20d8ab0b8b680491fd28 | [Verifier results](verification/results.md). Shared weights gained 1.54% over the fastest exact control, below the 5% admission gate. Retain the implementation on research and defer Phase G under its prerequisite. |
+
+The verifier source stays on `research/1211-verification`. The
+workspace at `integration-1211/f/source.bundle` retains its commits
+with the Phase E integration base as the bundle prerequisite.

@@ -44,6 +44,11 @@ batched decode path before touching persistent decode or large-model fused-dequa
 - Update this file (`AGENTS.md`) as you complete high-level tasks. 
 
 ## Current Progress
+- Phase F matched all verifier state but improved complete verification
+  by only 1.54% against the fastest exact control. Keep the verifier
+  on research and defer Phase G copy-only CLI work under the 5% gate.
+  Phase H is independent. See the
+  [verifier disposition](docs/experiments/2026-12-11-maxwell-integration/verification/results.md).
 - Phase E qualified the [joint-only Q8 FFN](docs/experiments/2026-12-11-maxwell-integration/compound-q8/results.md)
   for ordinary single rows on the tested Qwen geometry. Keep the
   original GGUF and require split down preparation. Leave the joint

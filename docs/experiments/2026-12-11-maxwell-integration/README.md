@@ -16,8 +16,8 @@ the cumulative implementation after each passing stage.
 | C | B | Opt-in exact head128 dense attention for positions 8193–8448 |
 | D | B and best qualified attention | [Prepared down and guarded readback](prepared-q8/results.md) opt-in. Reject vocabulary copy. [Upload repair](prepared-q8/uploads.md) always active. |
 | E | B and validated D ownership | [Joint-only Q8 FFN](compound-q8/results.md) opt-in. Reject duplicate storage and packed attention. |
-| F | B and required validated D/E internals | Transactional dense verification before shared-weight evaluation |
-| G | F clears correctness and verification latency | Opt-in prompt copying for CLI only |
+| F | B and required validated D/E internals | [Exact verifier parity passed](verification/results.md). The target missed the 5% gate and stays on research. |
+| G | F clears correctness and verification latency | Deferred. The complete-target prerequisite failed. |
 | H | A for F16, B plus separate scheduler coverage for head128 | Independent dense HTTP fairness, regardless of verifier outcome |
 
 Keep experiments on separate research/1211-* branches. Port passing changes
@@ -26,6 +26,8 @@ source and evidence. Leave every new acceleration off by default. Publish
 qualified revisions without merging. Record decisions and outstanding work
 in the project diary, dependencies in the knowledge graph and results in
 drawers. Verify all three after each phase.
+
+See [qualified runtime controls](runtime-selection.md) for flags, supported paths and memory costs.
 
 ## Foundation evidence
 
