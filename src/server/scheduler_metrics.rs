@@ -20,12 +20,15 @@ pub(super) struct SchedulerMetrics {
     pub sample_origin_unix_ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sampled_ids: Option<Vec<u32>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prefill_chunk_positions: Vec<usize>,
 }
 
 pub(super) struct SampleClock {
     start: Instant,
     unix_ns: u64,
     samples_ms: Vec<f64>,
+    prefill_chunk_positions: Vec<usize>,
 }
 
 impl SampleClock {
@@ -39,7 +42,12 @@ impl SampleClock {
             start,
             unix_ns,
             samples_ms: Vec::new(),
+            prefill_chunk_positions: Vec::new(),
         })
+    }
+
+    pub(super) fn record_prefill_chunk(&mut self, positions: usize) {
+        self.prefill_chunk_positions.push(positions);
     }
 
     pub(super) fn record(&mut self) {
@@ -56,21 +64,23 @@ impl SchedulerMetrics {
         clock: Option<SampleClock>,
     ) -> Self {
         let length = stopping.max_tokens.is_some_and(|max| ids.len() >= max);
-        let (prefill, decode, total, samples, origin, sampled_ids) = match clock {
-            None => (None, None, None, None, None, None),
-            Some(clock) => {
-                let first = clock.samples_ms.first().copied().unwrap_or(0.0);
-                let last = clock.samples_ms.last().copied().unwrap_or(first);
-                (
-                    Some(first),
-                    Some(last - first),
-                    Some(clock.start.elapsed().as_secs_f64() * 1000.0),
-                    Some(clock.samples_ms),
-                    Some(clock.unix_ns),
-                    Some(ids.to_vec()),
-                )
-            }
-        };
+        let (prefill, decode, total, samples, origin, sampled_ids, prefill_chunk_positions) =
+            match clock {
+                None => (None, None, None, None, None, None, Vec::new()),
+                Some(clock) => {
+                    let first = clock.samples_ms.first().copied().unwrap_or(0.0);
+                    let last = clock.samples_ms.last().copied().unwrap_or(first);
+                    (
+                        Some(first),
+                        Some(last - first),
+                        Some(clock.start.elapsed().as_secs_f64() * 1000.0),
+                        Some(clock.samples_ms),
+                        Some(clock.unix_ns),
+                        Some(ids.to_vec()),
+                        clock.prefill_chunk_positions,
+                    )
+                }
+            };
         Self {
             prompt_tokens,
             generated_tokens: ids.len(),
@@ -81,6 +91,7 @@ impl SchedulerMetrics {
             token_elapsed_ms: samples,
             sample_origin_unix_ns: origin,
             sampled_ids,
+            prefill_chunk_positions,
         }
     }
 }
