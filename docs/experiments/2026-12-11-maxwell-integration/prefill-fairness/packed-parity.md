@@ -50,6 +50,44 @@ confirmed by the runtime dispatch log. This result concerns the
 first sample of the pinned prompt. It establishes the correction for
 the observed divergence, with no general throughput claim.
 
+## Earlier evidence affected by the race
+
+The original December head64 four-client control gave first IDs
+`29901, 29958, 29901, 29958` for four identical prompts. The two-client
+control gave `13943, 6149`. Preserve these records as evidence of the
+fault and use the repaired probe for first-token parity. The separate
+mixed control still records a 60.532-second short-client gap during
+medium prefill. Its staggered requests reached prefill on different
+ticks, while the failing simultaneous controls could enter one packed
+batch. See `integration-1211/h/head64-baseline-01` and the repeated
+dispatch-confirmed reproductions in the archive below.
+
+The affected CUDA launch is reachable from batched server prefill and
+the optional single-sequence packed-prefix and packed-then-compress
+generation paths. In the retained Phase A–F serving measurements, all
+306 CLI and buffered HTTP trace logs inspected report ordinary
+full-layer forward. The serving harness clears the flags for those
+packed routes. The Phase E Q8 packed-weight study changed projection
+weight reads in the forward path and ran with ordinary prefill. Its
+recorded throughput comparison remains applicable to that dispatch.
+`integration-1211/h/packed-scope-audit-01.json` lists the inspected
+traces and the first samples recovered from the control responses.
+
+The old small varlen and packed-prefix correctness fixtures passed on
+their inputs, including during the earlier cumulative matrices. Treat
+those passes as coverage of the exercised shapes. The new repeated
+93-position reference case exposed a race they missed. The final CUDA
+matrix reruns the original fixtures alongside the new regression.
+
+The historical November head128 server allowed packed prefill in its
+simultaneous controls. All four first IDs per arm were `39814`, but
+the logs did not record whether each control took the packed route.
+Preserve the November timing and output records as historical evidence
+from that binary. Use the corrected December cohort for a new
+integration decision. In December the server's batched prefill
+admission requires head64, and the corrected head128 study runs both
+timing arms from the same repaired source.
+
 ## Provenance and replay
 
 The kernel and test change is
