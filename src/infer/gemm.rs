@@ -304,7 +304,7 @@ impl LoadedModel {
     }
 
     #[cfg(feature = "cuda")]
-    fn is_q8_projection(&self, ptr: *const c_void, k: i32, n: i32) -> Result<bool> {
+    pub(super) fn is_q8_projection(&self, ptr: *const c_void, k: i32, n: i32) -> Result<bool> {
         anyhow::ensure!(!ptr.is_null(), "null projection weight");
         let mut matches = self
             .device_tensors

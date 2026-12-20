@@ -14,6 +14,7 @@ use std::time::Instant;
 pub struct Q8ExecutionStats {
     pub tensors: usize,
     pub pairs: usize,
+    pub packed: bool,
     pub pair_bytes: usize,
     pub original_bytes: usize,
     pub resident_bytes: usize,
@@ -87,7 +88,7 @@ impl Q8ExecutionCache {
             );
             Ok((ptr, source))
         };
-        if config.joint != Joint::Native {
+        if config.joint != Joint::Native || config.packed {
             let c = &model.model_config;
             ensure!(
                 c.architecture == "qwen2"
@@ -97,12 +98,25 @@ impl Q8ExecutionCache {
                     && c.attention_head_count == 16
                     && c.attention_head_count_kv == 2
                     && c.attention_key_length == 128,
-                "experimental Q8 FFN requires Qwen2.5-3B geometry"
+                "experimental Q8 requires Qwen2.5-3B geometry"
             );
         }
         for i in 0..model.model_config.block_count as usize {
             let layer = model.map_standard_layer(i)?;
             plan.push(select(&layer.w_down)?);
+            if config.packed {
+                for (view, n) in [
+                    (&layer.wq, 2048),
+                    (&layer.wk, 256),
+                    (&layer.wv, 256),
+                    (&layer.wo, 2048),
+                ] {
+                    ensure!(
+                        model.is_q8_projection(view.dptr, 2048, n)?,
+                        "packed attention needs Q8_0 matrices"
+                    );
+                }
+            }
             if config.joint != Joint::Native {
                 ensure!(
                     (layer.d_model, layer.hidden_dim) == (2048, 11008),
@@ -123,6 +137,7 @@ impl Q8ExecutionCache {
                 .chain(joint.iter().map(|(_, _, pair)| pair.bytes)),
         )?;
         let mut stats = Q8ExecutionStats {
+            packed: config.packed,
             tensors: plan.len() + duplicates.len(),
             original_bytes: model.weights_len,
             ..Default::default()
@@ -198,6 +213,7 @@ mod tests {
             let mut config = Preparation {
                 joint,
                 budget: bytes - 1,
+                packed: false,
             };
             let err =
                 Q8ExecutionCache::build(&model, config, [0; 32], |_, _| panic!("over budget"))

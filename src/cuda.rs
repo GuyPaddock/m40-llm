@@ -206,6 +206,22 @@ mod ffi {
             N: i32,
             K: i32,
         ) -> i32;
+        pub fn m40llm_q8_packed_qkv(
+            ctx: *mut M40llmCudaContext,
+            x: *const c_void,
+            wq: *const c_void,
+            wk: *const c_void,
+            wv: *const c_void,
+            q: *mut c_void,
+            k: *mut c_void,
+            v: *mut c_void,
+        ) -> i32;
+        pub fn m40llm_q8_packed_out(
+            ctx: *mut M40llmCudaContext,
+            x: *const c_void,
+            wo: *const c_void,
+            y: *mut c_void,
+        ) -> i32;
         pub fn m40llm_q8_joint(
             ctx: *mut M40llmCudaContext,
             x: *const c_void,
@@ -1911,6 +1927,42 @@ impl CudaContext {
             let _ = (d_a_f32, d_b_f16, d_c_f32, m, n, k);
             Ok(())
         }
+    }
+
+    /// # Safety
+    /// One 2048-float input, corresponding Q8_0 columns of width 2048
+    /// and disjoint 2048/256/256 outputs must stay live through prefill.
+    #[cfg(feature = "cuda")]
+    pub(crate) unsafe fn q8_packed_qkv(
+        &self,
+        x: *const c_void,
+        weights: [*const c_void; 3],
+        outputs: [*mut c_void; 3],
+    ) -> Result<()> {
+        let _guard = self.inner.lock.lock().unwrap();
+        let [wq, wk, wv] = weights;
+        let [q, k, v] = outputs;
+        let rc = ffi::m40llm_q8_packed_qkv(self.inner.raw.as_ptr(), x, wq, wk, wv, q, k, v);
+        anyhow::ensure!(rc == 0, "m40llm_q8_packed_qkv failed: {rc}");
+        record_async_kernel("q8_packed_qkv");
+        Ok(())
+    }
+
+    /// # Safety
+    /// Disjoint 2048-float buffers and the 2048 x 2048 Q8_0 weight
+    /// matrix must stay live on this device through prefill completion.
+    #[cfg(feature = "cuda")]
+    pub(crate) unsafe fn q8_packed_out(
+        &self,
+        x: *const c_void,
+        wo: *const c_void,
+        y: *mut c_void,
+    ) -> Result<()> {
+        let _guard = self.inner.lock.lock().unwrap();
+        let rc = ffi::m40llm_q8_packed_out(self.inner.raw.as_ptr(), x, wo, y);
+        anyhow::ensure!(rc == 0, "m40llm_q8_packed_out failed: {rc}");
+        record_async_kernel("q8_packed_out");
+        Ok(())
     }
 
     /// # Safety

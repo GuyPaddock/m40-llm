@@ -82,6 +82,18 @@ int m40llm_gemm_f32xf16_gguf_f32(M40llmCudaContext* ctx, const void* d_A_f32, co
     (void)ctx; (void)d_A_f32; (void)d_B_f16; (void)d_C_f32; (void)M; (void)N; (void)K; return -1;
 }
 
+int m40llm_q8_packed_qkv(M40llmCudaContext* ctx, const float* x,
+    const uint16_t* wq, const uint16_t* wk, const uint16_t* wv,
+    float* q, float* k, float* v) {
+    (void)ctx; (void)x; (void)wq; (void)wk; (void)wv;
+    (void)q; (void)k; (void)v; return -1;
+}
+
+int m40llm_q8_packed_out(M40llmCudaContext* ctx, const float* x,
+    const uint16_t* wo, float* y) {
+    (void)ctx; (void)x; (void)wo; (void)y; return -1;
+}
+
 int m40llm_q8_joint(M40llmCudaContext* ctx, const float* x, const void* scales,
     const void* words, float* gate, float* up, float* hidden, int n, int k) {
     (void)ctx; (void)x; (void)scales; (void)words; (void)gate; (void)up;

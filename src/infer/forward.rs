@@ -343,20 +343,34 @@ impl LoadedModel {
                         CudaStream::Decode,
                         "attn_norm_to_qkv_project",
                     )?;
-                    self.qkv_project_f32xf16_gguf_f32_async(
-                        ws.d_xn,
-                        1,
-                        d_model,
-                        d_wq_f16,
-                        d_model,
-                        d_wk_f16,
-                        kv_dim as i32,
-                        d_wv_f16,
-                        kv_dim as i32,
-                        ws.dq,
-                        ws.dk,
-                        ws.dv,
-                    )?;
+                    if self.q8_execution.stats().packed
+                        && d_model == 2048
+                        && kv_dim == 256
+                        && self.is_q8_projection(d_wq_f16, 2048, 2048)?
+                        && self.is_q8_projection(d_wk_f16, 2048, 256)?
+                        && self.is_q8_projection(d_wv_f16, 2048, 256)?
+                    {
+                        self.cuda.q8_packed_qkv(
+                            ws.d_xn,
+                            [d_wq_f16, d_wk_f16, d_wv_f16],
+                            [ws.dq, ws.dk, ws.dv],
+                        )?;
+                    } else {
+                        self.qkv_project_f32xf16_gguf_f32_async(
+                            ws.d_xn,
+                            1,
+                            d_model,
+                            d_wq_f16,
+                            d_model,
+                            d_wk_f16,
+                            kv_dim as i32,
+                            d_wv_f16,
+                            kv_dim as i32,
+                            ws.dq,
+                            ws.dk,
+                            ws.dv,
+                        )?;
+                    }
                     self.apply_qkv_bias_async(qkv_bias, 1, d_model as usize, kv_dim as usize, ws)?;
                     log_profiled_op(
                         &label,
@@ -466,14 +480,21 @@ impl LoadedModel {
                         CudaStream::Decode,
                         "attention_to_out_project",
                     )?;
-                    self.out_proj_f32xf16_gguf_f32_async(
-                        ws.datt as *const c_void,
-                        d_wo_f16,
-                        ws.dy_attn,
-                        1,
-                        d_model,
-                        d_model,
-                    )?;
+                    if self.q8_execution.stats().packed
+                        && d_model == 2048
+                        && self.is_q8_projection(d_wo_f16, 2048, 2048)?
+                    {
+                        self.cuda.q8_packed_out(ws.datt, d_wo_f16, ws.dy_attn)?;
+                    } else {
+                        self.out_proj_f32xf16_gguf_f32_async(
+                            ws.datt as *const c_void,
+                            d_wo_f16,
+                            ws.dy_attn,
+                            1,
+                            d_model,
+                            d_model,
+                        )?;
+                    }
                     log_profiled_op(
                         &label,
                         "out_project",
@@ -2736,4 +2757,98 @@ impl LoadedModel {
             )
         }
     }
+}
+
+#[cfg(all(test, feature = "cuda", nvcc))]
+#[test]
+#[ignore = "requires pinned Qwen Q8_0 and an isolated M40"]
+fn packed_qwen_matches_all_native_projections_and_bias() -> Result<()> {
+    use super::execution_weights::Preparation;
+    use super::workspace::ForwardWorkspace;
+    use crate::cuda::CudaContext;
+    let initial = CudaContext::total_device_bytes();
+    let path = std::path::PathBuf::from(
+        std::env::var_os("M40LLM_Q8_GENERATION_MODEL").context("set Qwen GGUF")?,
+    );
+    let mut config = Preparation::down(823 << 20);
+    config.packed = true;
+    let model = LoadedModel::load_with_preparation(
+        crate::gguf::load_gguf(&path)?,
+        std::fs::read(&path)?,
+        -1,
+        Some(config),
+    )?;
+    assert!(model.q8_execution.stats().packed);
+    assert_eq!(
+        CudaContext::total_device_bytes(),
+        initial + model.weights_len + 862_322_688
+    );
+    let ctx = &model.cuda;
+    let owner = ForwardWorkspace::new(ctx, 2048, 256, 11008)?;
+    let ws = owner.ptrs();
+    let poison = [0x7fc0_f00du32; 2048];
+    let read = |p: *mut c_void, n: usize| -> Result<Vec<u32>> {
+        let mut bits = vec![0u32; n];
+        unsafe {
+            ctx.memcpy_d2h(bits.as_mut_ptr().cast(), p, n * 4)?;
+        }
+        assert!(bits.iter().all(|&v| f32::from_bits(v).is_finite()));
+        Ok(bits)
+    };
+    let qkv = || -> Result<_> { Ok([read(ws.dq, 2048)?, read(ws.dk, 256)?, read(ws.dv, 256)?]) };
+    for i in 0..36 {
+        let layer = model.map_standard_layer(i)?;
+        let bias = model.qkv_bias_ptrs(&layer)?.context("missing Qwen bias")?;
+        let [q, k, v, o] = [layer.wq.dptr, layer.wk.dptr, layer.wv.dptr, layer.wo.dptr];
+        let x: Vec<f32> = (0..2048)
+            .map(|j| {
+                if j < 32 {
+                    0.0
+                } else {
+                    (((j + i) * 31 % 97) as f32 - 48.0) / 47.0
+                }
+            })
+            .collect();
+        // Each source and destination uses its mapped single-row extent.
+        // Finish both streams before inspecting or poisoning the workspace.
+        unsafe {
+            ctx.memcpy_h2d(ws.d_xn, x.as_ptr().cast(), 8192)?;
+        }
+        let project = |packed: bool| -> Result<_> {
+            unsafe {
+                for (p, n) in [
+                    (ws.dq, 2048),
+                    (ws.dk, 256),
+                    (ws.dv, 256),
+                    (ws.dy_attn, 2048),
+                ] {
+                    ctx.memcpy_h2d(p, poison.as_ptr().cast(), n * 4)?;
+                }
+                if packed {
+                    ctx.q8_packed_qkv(ws.d_xn, [q, k, v], [ws.dq, ws.dk, ws.dv])?;
+                    ctx.q8_packed_out(ws.d_xn, o, ws.dy_attn)?;
+                } else {
+                    model.qkv_project_f32xf16_gguf_f32_async(
+                        ws.d_xn, 1, 2048, q, 2048, k, 256, v, 256, ws.dq, ws.dk, ws.dv,
+                    )?;
+                    model.out_proj_f32xf16_gguf_f32_async(ws.d_xn, o, ws.dy_attn, 1, 2048, 2048)?;
+                }
+            }
+            ctx.synchronize_stream(CudaStream::Prefill)?;
+            let before = qkv()?;
+            let out = read(ws.dy_attn, 2048)?;
+            model.apply_qkv_bias_async(Some(bias), 1, 2048, 256, ws)?;
+            ctx.synchronize_stream(CudaStream::Decode)?;
+            Ok((before, qkv()?, out))
+        };
+        let reference = project(false)?;
+        let actual = project(true)?;
+        assert!(actual.0 == reference.0, "layer {i} QKV");
+        assert!(actual.1 == reference.1, "layer {i} biased QKV");
+        assert!(actual.2 == reference.2, "layer {i} attention output");
+    }
+    drop(owner);
+    drop(model);
+    assert_eq!(CudaContext::total_device_bytes(), initial);
+    Ok(())
 }

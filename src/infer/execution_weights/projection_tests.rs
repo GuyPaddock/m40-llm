@@ -379,6 +379,7 @@ fn joint_qwen_owns_and_executes_exact_pairs() -> Result<()> {
             Some(Preparation {
                 joint,
                 budget: bytes,
+                packed: false,
             }),
         )?;
         let cache = &model.q8_execution;

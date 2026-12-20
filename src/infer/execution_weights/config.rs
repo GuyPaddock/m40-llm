@@ -27,6 +27,7 @@ impl Joint {
 pub(in crate::infer) struct Preparation {
     pub(super) budget: usize,
     pub(super) joint: Joint,
+    pub(in crate::infer) packed: bool,
 }
 
 impl Preparation {
@@ -44,11 +45,12 @@ impl Preparation {
             read("M40LLM_Q8_FFN_KERNEL")?.as_deref(),
             read("M40LLM_Q8_FFN_OWNERSHIP")?.as_deref(),
         )?;
+        let packed = Self::packed_mode(read("M40LLM_Q8_ATTN_PROJECTIONS")?.as_deref())?;
         let mode = read("M40LLM_Q8_EXECUTION_WEIGHTS")?.unwrap_or_else(|| "off".into());
         if matches!(mode.as_str(), "off" | "0") {
             ensure!(
-                joint == Joint::Native,
-                "joint Q8 requires split preparation"
+                joint == Joint::Native && !packed,
+                "experimental Q8 requires split preparation"
             );
             return Ok(None);
         }
@@ -63,7 +65,16 @@ impl Preparation {
             budget.as_deref().unwrap_or("6144"),
         )?;
         config.joint = joint;
+        config.packed = packed;
         Ok(Some(config))
+    }
+
+    fn packed_mode(mode: Option<&str>) -> Result<bool> {
+        match mode {
+            None | Some("native") => Ok(false),
+            Some("packed-blocks") => Ok(true),
+            _ => anyhow::bail!("M40LLM_Q8_ATTN_PROJECTIONS must be native or packed-blocks"),
+        }
     }
 
     fn parse(families: &str, mib: &str) -> Result<Self> {
@@ -79,10 +90,11 @@ impl Preparation {
         Ok(Self::down(budget))
     }
 
-    pub(super) fn down(budget: usize) -> Self {
+    pub(in crate::infer) fn down(budget: usize) -> Self {
         Self {
             budget,
             joint: Joint::Native,
+            packed: false,
         }
     }
 
@@ -103,6 +115,15 @@ impl Preparation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn packed_requires_explicit_selection() -> Result<()> {
+        assert!(!Preparation::packed_mode(None)?);
+        assert!(!Preparation::packed_mode(Some("native"))?);
+        assert!(Preparation::packed_mode(Some("packed-blocks"))?);
+        assert!(Preparation::packed_mode(Some("packed-warp-256")).is_err());
+        Ok(())
+    }
+
     #[test]
     fn ownership_requires_the_joint_kernel() -> Result<()> {
         let kernel = Some("joint-shared-scales-128");
