@@ -13,6 +13,7 @@ mod config;
 pub(super) use config::Preparation;
 #[cfg(feature = "cuda")]
 mod device;
+mod pair;
 #[cfg(test)]
 mod tests;
 
