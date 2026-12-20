@@ -47,9 +47,12 @@ at 412eb56f0fe2a598ef66e77d2190bc9ccf9090b4.
 | c54342409d26f9345efbaa89ffecd04ba98b6e25 | General upload readiness from ad217af2add49e09287b54a7e30464616faa65af. Reproduced on main. |
 | 18895a778036dd9fca3f45572866da8f9b216c6c | Corrected cumulative run, separate raw evidence. |
 | 6b8f0dc35982dac17dfb0c806514c4e1556593f0 | Pin upload exposure and repeat individual controls and long deadline. |
+| 4dc4c441b66f9e9983e658b4697c19c045d519b9 | Record the corrected Phase D cumulative qualification, including matched native controls and early upload-exposure findings. |
 | c9426a0d8d904dc1a2f57d636521f5145ae4576a | Phase D publication and Phase E base. |
 | 3b5a97e3f8ada85e6b08a5fa4c8cd32a45a5e08b | Joint weight layout from 4644d561d0c9c19bab322cb53276c2f5c96eb874. |
 | 1b6f2ef9ac070092b2aa1fe7ed73ee712d520470 | Exact CUDA gate/up and SwiGLU from 8a27df39f991bd9e07c6111a866907c43f0b3996. |
 | 3e5221e73d47d69ed9cd8c1ae2b4591e5536a872 | Narrow a4a62927eee4e09b9fe194d718a6202c16839a02 to joint-only and reject duplicate storage. Exclude bace1b1c0da4f2c92a68702e194fa381449e8bd6 packed attention. |
 | 1668b5a9e37d99199d9715a8047a4183167df850 | State and dispatch checks adapted from eb12c4d02311e57b7d4f838bae44f380cf9ed873 with sampling and stop assertions. |
 | 3e5b850f3bbcad3c66dc305301206b6731b0294c | Cumulative qualification using c4f2a3fb1412aa7226aabd1066488f4756821f4f and c8afd7078a13754a12a8140bc2b03a43ab0e9ace. |
+| aefeb5c77eb9132ce18b60855a4fb9549aea3964 | Retain the Phase E qualification, exact state, regression counts and evidence archive. |
+| 097792435090291038d47c31b7f64dac12ca15d2 | Document joint-only loading, actual memory costs, flag dependencies and unchanged default dispatch. Published Phase E base for the independent verifier and HTTP studies. |
