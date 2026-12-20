@@ -14,7 +14,7 @@ the cumulative implementation after each passing stage.
 | A | Current main | Checked GGUF views, Q8 history barriers and graph arithmetic |
 | B | A | Native Q8 projection and head admission on all 36 Qwen layers |
 | C | B | Opt-in exact head128 dense attention for positions 8193–8448 |
-| D | B and best qualified attention | Budgeted prepared down and vocabulary, then greedy readback |
+| D | B and best qualified attention | [Prepared down and guarded readback](prepared-q8/results.md) opt-in. Reject vocabulary copy. [Upload repair](prepared-q8/uploads.md) always active. |
 | E | B and validated D ownership | Gate/up pairing, compound allocation and packed attention |
 | F | B and required validated D/E internals | Transactional dense verification before shared-weight evaluation |
 | G | F clears correctness and verification latency | Opt-in prompt copying for CLI only |

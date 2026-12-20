@@ -35,3 +35,15 @@ at 412eb56f0fe2a598ef66e77d2190bc9ccf9090b4.
 | b71ab2de7ec793354904edda8d6619a79791dbee | Reuse the complete historical Qwen state test from 91dc51c0778642f7cc5bcf43dc6df7c43839242c. Keep the scalar oracle d3e99694eb9f97d92abaab703d3143435e57d260 on the research branch. |
 | 2d3c5a6abf66327513a15ee3c291547c5d577599 | Accept explicit predecessor and candidate binaries at a fixed KV policy for cumulative serving tests. |
 | 8cd79fd6b2ca3be308963f97b687e94f2f4541fd | Require full short-state digests across the release matrix. Recheck behavior against 3595748693ef93d48492db7c43d72aa038021678. |
+| 9ef774e5edd88c28d38462da1dc7a8ec25be6cc3 | Phase C publication and Phase D base. |
+| b873ced9b25b1ea1bc511ff13c57380d501e968a | Lossless scale and code planes from 204330aea851bb6fb2fc920fb044f1118c74ecf1. |
+| 7af73373149c66b61a20c23aeec9fa3905ff0de7 | Context-owned buffers from 664b21941df3402f2741c0b58e8758a64c098df0. |
+| cd7b20bc0e127a268160fb5fb5d5a26d5d5e86c8 | Narrow d6d64a987c1a55415cfb4b7a8add2b34615f1554 to down. CUDA LoadedModel literals need the new default field. |
+| e2228afbfb8ea11d094c4b806a26056c28f14fea | Whole-block projection and dispatch from 1975e9da1000776ec7e3e3b5cfae9260b020bfa7 and f44673485c1d0dd3fad0bd205dc6d6586eb5846d. |
+| 54fe988839cf0be9f4e0e70b7d620bc87a8063bb | Guarded greedy reduction from 2bf98f69f1cb308da6c064fc39685b89e15ffda8. |
+| 3a5ea3929b99660dd680faa340eaf52a7cda6d3d | Sampling opt-in from 4a2d7718756ff75b069f9a1c325f846f74aefc0e. |
+| 9a28f8654c31f6f63c45304e485bf76c60d62513 | State and dispatch assertions from 053cc22d10fc0c31f366760a0ed20974bb37423c and db825c5ab63da63580427379027a79df01a2acfc. |
+| 19a4407d1e55c749d24a2132ab942452bc1113ad | Paired runner from 029a2f4da6d56ee17caa7da8d187f636ad80d201. First matrix failed. |
+| c54342409d26f9345efbaa89ffecd04ba98b6e25 | General upload readiness from ad217af2add49e09287b54a7e30464616faa65af. Reproduced on main. |
+| 18895a778036dd9fca3f45572866da8f9b216c6c | Corrected cumulative run, separate raw evidence. |
+| 6b8f0dc35982dac17dfb0c806514c4e1556593f0 | Pin upload exposure and repeat individual controls and long deadline. |
