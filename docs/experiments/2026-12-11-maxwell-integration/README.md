@@ -15,7 +15,7 @@ the cumulative implementation after each passing stage.
 | B | A | Native Q8 projection and head admission on all 36 Qwen layers |
 | C | B | Opt-in exact head128 dense attention for positions 8193–8448 |
 | D | B and best qualified attention | [Prepared down and guarded readback](prepared-q8/results.md) opt-in. Reject vocabulary copy. [Upload repair](prepared-q8/uploads.md) always active. |
-| E | B and validated D ownership | Gate/up pairing, compound allocation and packed attention |
+| E | B and validated D ownership | [Joint-only Q8 FFN](compound-q8/results.md) opt-in. Reject duplicate storage and packed attention. |
 | F | B and required validated D/E internals | Transactional dense verification before shared-weight evaluation |
 | G | F clears correctness and verification latency | Opt-in prompt copying for CLI only |
 | H | A for F16, B plus separate scheduler coverage for head128 | Independent dense HTTP fairness, regardless of verifier outcome |
