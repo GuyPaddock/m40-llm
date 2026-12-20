@@ -1675,6 +1675,7 @@ impl CudaContext {
             if kv.is_null() {
                 return Err(anyhow::anyhow!("m40llm_kvcache_create returned null"));
             }
+            crate::profile::record_stream_sync("kvcache_initialization");
             Ok(kv)
         }
 
@@ -1723,6 +1724,7 @@ impl CudaContext {
                     "m40llm_kvcache_create_compressed returned null"
                 ));
             }
+            crate::profile::record_stream_sync("kvcache_initialization");
             Ok(kv)
         }
 
