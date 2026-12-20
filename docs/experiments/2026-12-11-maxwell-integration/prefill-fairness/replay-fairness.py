@@ -40,7 +40,11 @@ def trace(directory, label, expected, diagnostic):
             "stop": metrics["stop_reason"],
             "http_wall_ms": after - before,
         }
+        chunks = metrics.get("prefill_chunk_positions", [])
+        assert all(type(width) is int and 1 <= width <= 16 for width in chunks)
+        assert sum(chunks) <= prompt_tokens
         if diagnostic:
+            current["prefill_chunk_positions"] = chunks
             origin = (int(metrics["sample_origin_unix_ns"]) - client_origin) / 1e6
             times = metrics["token_elapsed_ms"]
             ids = metrics["sampled_ids"]
@@ -60,7 +64,7 @@ def trace(directory, label, expected, diagnostic):
             })
         else:
             assert not {
-                "token_elapsed_ms", "sampled_ids", "sample_origin_unix_ns"
+                "token_elapsed_ms", "sampled_ids", "sample_origin_unix_ns", "prefill_chunk_positions"
             }.intersection(metrics)
         rows.append(current)
         submitted.append(before)
@@ -120,13 +124,16 @@ def median_bootstrap(values):
     return distribution[249], distribution[9749]
 
 
-def compare(directory, expected):
+def compare(directory, expected, require_dispatch=False):
     peaks = cohorts(directory)
     pairs = []
     for count, label in [(1, "one"), (2, "two"), (4, "four")]:
         arms = [trace(directory, f"{label}-{arm}", [expected[0]] * count, True)
                 for arm in ("baseline", "candidate")]
         assert signature(arms[0], True) == signature(arms[1], True), label
+        assert not any(row["prefill_chunk_positions"] for row in arms[0]["rows"])
+        if count == 1:
+            assert not any(row["prefill_chunk_positions"] for row in arms[1]["rows"])
     for index in range(5):
         observations = []
         for arm in ("baseline", "candidate"):
@@ -135,8 +142,18 @@ def compare(directory, expected):
             primary = trace(directory, f"primary-{label}", expected, False)
             assert signature(diagnostic, False) == signature(primary, False)
             assert [row["generated"] for row in diagnostic["rows"]] == [128, 32]
+            recovered = mixed(diagnostic)
+            short_chunks, medium_chunks = (
+                row["prefill_chunk_positions"] for row in diagnostic["rows"]
+            )
+            if arm == "baseline":
+                assert not short_chunks and not medium_chunks
+            elif require_dispatch and recovered["overlap"]:
+                assert not short_chunks, f"short request chunked before the mixed window in {label}"
+                assert medium_chunks, f"candidate did not dispatch a mixed chunk in {label}"
             observations.append({
-                **mixed(diagnostic),
+                **recovered,
+                "medium_prefill_chunk_positions": medium_chunks,
                 "signature": signature(diagnostic, True),
                 "wall_ms": primary["makespan_ms"],
                 "aggregate_tps": primary["aggregate_tps"],
@@ -182,6 +199,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--baseline", action="store_true")
+    parser.add_argument("--require-dispatch", action="store_true")
     args = parser.parse_args()
     tokens = load(args.directory, "prompt-ids.json")
     assert [row["case"] for row in tokens] == ["short", "medium"]
@@ -197,5 +215,5 @@ if __name__ == "__main__":
         )
         report = {**scores, "prompt_counts": expected, "peaks_mib": cohorts(args.directory)}
     else:
-        report = compare(args.directory, expected)
+        report = compare(args.directory, expected, require_dispatch=args.require_dispatch)
     print(json.dumps(report, indent=2))

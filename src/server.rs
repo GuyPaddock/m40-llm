@@ -320,15 +320,27 @@ impl DecodeSchedulerRequest {
     }
 
     fn step(&mut self) -> Result<DecodeSchedulerStep> {
+        self.step_through(self.ids.len())
+    }
+
+    /// Advance through an absolute prefix and sample after the full prompt.
+    fn step_through(&mut self, input_end: usize) -> Result<DecodeSchedulerStep> {
         if self.stopping.should_stop(&self.generated) {
             return Ok(DecodeSchedulerStep::Complete);
         }
+        anyhow::ensure!(
+            self.session.processed_len() < input_end && input_end <= self.ids.len(),
+            "invalid scheduler prefix"
+        );
         let _kv_runtime_guard = ScopedRuntimeConfig::new(self.session.kv_compression().clone());
         let logits = self
             .session
-            .logits_for_ids(&self.ids, |logits| log_top_logits(logits, 8))?;
+            .logits_for_ids(&self.ids[..input_end], |logits| log_top_logits(logits, 8))?;
         if logits.is_empty() {
             anyhow::bail!("logits_fn returned empty logits");
+        }
+        if input_end < self.prompt_token_len {
+            return Ok(DecodeSchedulerStep::Continue);
         }
         let next = self.sampler.sample(&logits)? as u32;
         self.ids.push(next);
@@ -374,9 +386,8 @@ impl DecodeSchedulerRequest {
 
     fn is_pending_prefill(&self) -> bool {
         self.session.can_forward()
-            && self.session.processed_len() == 0
+            && self.session.processed_len() < self.prompt_token_len
             && self.generated.is_empty()
-            && !self.ids.is_empty()
             && !self.stopping.should_stop(&self.generated)
     }
 
@@ -556,7 +567,7 @@ fn scheduler_can_use_batched_prefill(
     }
     if !requests
         .iter()
-        .all(DecodeSchedulerRequest::is_pending_prefill)
+        .all(|request| request.is_pending_prefill() && request.session.processed_len() == 0)
     {
         log_batch_prefill_fallback("not all active requests are pending prompt prefill");
         return false;
@@ -650,6 +661,7 @@ fn process_scheduler_batch_tick(
     state: &AppState,
     current_requests: Vec<DecodeSchedulerRequest>,
     active: &mut VecDeque<DecodeSchedulerRequest>,
+    chunk_dense_prefill: bool,
 ) {
     let (prefill_requests, decode_requests, complete_requests) =
         split_scheduler_requests(current_requests);
@@ -666,7 +678,25 @@ fn process_scheduler_batch_tick(
     }
 
     if !prefill_requests.is_empty() {
-        if scheduler_can_use_batched_prefill(state, &prefill_requests) {
+        if chunk_dense_prefill && !decode_requests.is_empty() {
+            const MAX_POSITIONS: usize = 16;
+            let mut pending = prefill_requests.into_iter();
+            if let Some(mut request) = pending.next() {
+                active.extend(pending);
+                let start = request.session.processed_len();
+                let end = (start + MAX_POSITIONS).min(request.prompt_token_len);
+                crate::profile::record_launch("server_scheduler_dense_prefill_chunk_tick");
+                let result = request.step_through(end);
+                if let (Ok(_), Some(clock)) = (&result, &mut request.sample_clock) {
+                    clock.record_prefill_chunk(end - start);
+                }
+                match result {
+                    Ok(DecodeSchedulerStep::Continue) => active.push_back(request),
+                    Ok(DecodeSchedulerStep::Complete) => request.send_complete(),
+                    Err(err) => request.send_error(err),
+                }
+            }
+        } else if scheduler_can_use_batched_prefill(state, &prefill_requests) {
             process_scheduler_prefill_tick(state, prefill_requests, active);
         } else {
             for mut request in prefill_requests {
@@ -757,6 +787,8 @@ async fn decode_scheduler_loop(
     state: Arc<AppState>,
     mut rx: mpsc::Receiver<DecodeSchedulerCommand>,
 ) {
+    let chunk_dense_prefill = !state.kv_compression.mode.is_enabled()
+        && std::env::var("M40LLM_RESEARCH_DENSE_PREFILL_CHUNKS").as_deref() == Ok("1");
     let mut next_request_id: crate::decode_batch::DecodeRequestId = 1;
     let mut active: VecDeque<DecodeSchedulerRequest> = VecDeque::new();
 
@@ -800,7 +832,12 @@ async fn decode_scheduler_loop(
             let _generation_guard = state.generation_lock.lock().await;
 
             let current_requests: Vec<DecodeSchedulerRequest> = active.drain(..).collect();
-            process_scheduler_batch_tick(&state, current_requests, &mut active);
+            process_scheduler_batch_tick(
+                &state,
+                current_requests,
+                &mut active,
+                chunk_dense_prefill,
+            );
         }
 
         tokio::task::yield_now().await;
@@ -1416,3 +1453,6 @@ async fn generate(
     );
     Ok(Json(GenerateResponse { output: text }).into_response())
 }
+
+#[cfg(all(test, feature = "cuda", nvcc))]
+mod prefill_chunk_tests;

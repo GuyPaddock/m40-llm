@@ -154,7 +154,7 @@ snap > "$out/complete.txt"
 bash -O nullglob "$here/foundation/gpu-owners.sh" "$out" > "$out/owners.tsv"
 if [[ "$phase" == compare ]]; then
     python3 "$nov/score-chunking.py" "$out" > "$out/summary.json"
-    python3 "$script_dir/replay-fairness.py" "$out" > "$out/replay.json"
+    python3 "$script_dir/replay-fairness.py" --require-dispatch "$out" > "$out/replay.json"
     test "$(jq -er .decision "$out/summary.json")" = "$(jq -er .decision "$out/replay.json")"
 else
     python3 "$script_dir/replay-fairness.py" --baseline "$out" > "$out/baseline.json"
