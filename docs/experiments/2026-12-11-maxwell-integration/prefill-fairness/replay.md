@@ -44,7 +44,7 @@ November scorer's decision and the independent replay.
 
 ```sh
 python3 "$study/replay-fairness.py" --baseline "$RAW/h/head64-baseline"
-python3 "$study/replay-fairness.py" "$RAW/h/compare"
+python3 "$study/replay-fairness.py" --require-dispatch "$RAW/h/compare"
 ```
 
 The baseline replay requires an overlapping gap during the medium
@@ -53,3 +53,17 @@ short-request gap across the entire trace. It also reports the median
 and P95 gaps, medium first-sample time, group wall time, aggregate
 throughput, short samples during medium prefill and sampled process
 peak. Preserve the input manifests and raw responses for each arm.
+
+Replay the published cohort from its archive without starting CUDA.
+Use a fresh extraction directory and the recorded device-log timezone.
+
+```sh
+(cd "$study" && sha256sum -c fairness-evidence.sha256)
+mkdir -p "$RAW/h/replay-archive"
+tar -xzf "$study/fairness-evidence.tar.gz" -C "$RAW/h/replay-archive"
+measured="$RAW/h/replay-archive/compare-01"
+TZ=America/New_York bash -O nullglob "$study/../foundation/gpu-owners.sh" "$measured" |
+    cmp - "$measured/owners.tsv"
+python3 "$study/replay-fairness.py" --require-dispatch "$measured" |
+    cmp - "$measured/replay.json"
+```
