@@ -217,3 +217,86 @@ fn varlen_prefill_plan_rejects_unsupported_head_dim() -> Result<()> {
     assert!(err.to_string().contains("head_dim=64 or 128 only"));
     Ok(())
 }
+/// Identical prompts and sharply separated scores must agree across
+/// independent packed CTAs and all active denominator warps.
+#[test]
+#[ignore = "requires isolated sm_52 hardware"]
+fn repeated_packed_prefill_keeps_softmax_maximum_stable() -> Result<()> {
+    use m40_llm::cuda::{CudaContext, DeviceBuffer};
+
+    let ctx = CudaContext::new_m40()?;
+    cuda_env::require_sm52(&ctx)?;
+    const TOKENS: usize = 93;
+    const Q_HEADS: usize = 4;
+    const KV_HEADS: usize = 2;
+    let meta = BatchMetadata::new(vec![
+        BatchSequence {
+            seq_len: TOKENS as u32,
+            query_len: TOKENS as u32,
+            kv_len: TOKENS as u32,
+        };
+        2
+    ])?;
+    for head_dim in [64, 128] {
+        let q_row_count = TOKENS * Q_HEADS * head_dim;
+        let kv_row_count = TOKENS * KV_HEADS * head_dim;
+        let activations = |width: usize, salt: usize| -> Vec<f32> {
+            (0..2 * width)
+                .map(|i| (((i % width) * salt % 503) as f32 - 251.0) / 38.0)
+                .collect()
+        };
+        let q = activations(q_row_count, 37);
+        let k = activations(kv_row_count, 79);
+        let v = activations(kv_row_count, 19);
+        let expected = cpu_prefill_gqa_varlen(&q, &k, &v, &meta, Q_HEADS, KV_HEADS, head_dim);
+        let upload = |label, weights: &[f32]| -> Result<DeviceBuffer> {
+            let bytes = f32s_to_bytes(weights);
+            let buffer = DeviceBuffer::new_tagged(&ctx, bytes.len(), label)?;
+            unsafe {
+                ctx.memcpy_h2d(buffer.as_mut_ptr(), bytes.as_ptr().cast(), bytes.len())?;
+                // An ordered readback rules out an input transfer race in the control.
+                let mut completed = vec![0u8; bytes.len()];
+                ctx.memcpy_d2h(
+                    completed.as_mut_ptr() as *mut c_void,
+                    buffer.as_ptr(),
+                    completed.len(),
+                )?;
+                assert_eq!(completed, bytes);
+            }
+            Ok(buffer)
+        };
+        let d_q = upload("prefill-repeat-q", &q)?;
+        let d_k = upload("prefill-repeat-k", &k)?;
+        let d_v = upload("prefill-repeat-v", &v)?;
+        let bytes_out = std::mem::size_of_val(expected.as_slice());
+        let output = DeviceBuffer::new_tagged(&ctx, bytes_out, "prefill-repeat-out")?;
+        let plan = VarlenPrefillPlan::new(&ctx, meta.clone(), head_dim as u32)?;
+        for repeat in 0..4 {
+            let mut results = vec![0xFFu8; bytes_out];
+            unsafe {
+                plan.dispatch_async(
+                    d_q.as_ptr(),
+                    d_k.as_ptr(),
+                    d_v.as_ptr(),
+                    Q_HEADS as u32,
+                    KV_HEADS as u32,
+                    output.as_mut_ptr(),
+                )?;
+                ctx.synchronize_stream(CudaStream::Prefill)?;
+                ctx.memcpy_d2h(results.as_mut_ptr().cast(), output.as_ptr(), bytes_out)?;
+            }
+            let actual = bytes_to_f32s(&results);
+            assert_eq!(actual.len(), 2 * q_row_count);
+            for (index, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
+                assert!(
+                    (got - want).abs() <= 1e-3,
+                    "width {head_dim} repeat {repeat} element {index}: {got} != {want}"
+                );
+            }
+            for (left, right) in actual[..q_row_count].iter().zip(&actual[q_row_count..]) {
+                assert_eq!(left.to_bits(), right.to_bits(), "identical packed prompts");
+            }
+        }
+    }
+    Ok(())
+}

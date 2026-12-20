@@ -44,6 +44,11 @@ batched decode path before touching persistent decode or large-model fused-dequa
 - Update this file (`AGENTS.md`) as you complete high-level tasks. 
 
 ## Current Progress
+- The existing packed prefill attention now separates the shared
+  softmax maximum read from denominator scratch reuse. Both head
+  widths passed the multiwarp regression. Preserve the dispatch
+  defaults and keep the
+  [packed repair evidence](docs/experiments/2026-12-11-maxwell-integration/prefill-fairness/packed-parity.md).
 - Phase F matched all verifier state but improved complete verification
   by only 1.54% against the fastest exact control. Keep the verifier
   on research and defer Phase G copy-only CLI work under the 5% gate.

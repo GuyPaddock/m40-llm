@@ -70,3 +70,4 @@ at 412eb56f0fe2a598ef66e77d2190bc9ccf9090b4.
 The verifier source stays on `research/1211-verification`. The
 workspace at `integration-1211/f/source.bundle` retains its commits
 with the Phase E integration base as the bundle prerequisite.
+| 875f06417555d0c6d578ab5f58013474f007ac65 | [Packed prefill correction](prefill-fairness/packed-parity.md). Identical head64 inputs diverged within packed batches on pinned main and the December control. The read-before-reuse barrier passed the repeated CPU-reference tests and real TinyLlama first-token groups. The scoped repair is independent of the fairness experiment. |
