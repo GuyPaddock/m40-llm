@@ -8,6 +8,21 @@ Phase G requires a verifier that passes the complete-target gate.
 Record Phase G as **deferred by prerequisite**, with no copy benchmark
 or CLI wiring in this phase.
 
+## Research provenance
+
+The November 6 brief highlighted Qualcomm's OpenCL multi-column Q6_K
+vocabulary-head GEMV for verifying two to four tokens, contributed by
+Li He and Shangqing Gu. It motivated the shared-weight comparison for
+small verification batches. Leviathan, Kalman and Matias provide the
+algorithmic background for speculative decoding. [llama.cpp #31758](https://github.com/ggml-org/llama.cpp/pull/31758),
+[merged revision](https://github.com/ggml-org/llama.cpp/commit/4b77dee0524c64b8471869232e2958bd9589607d),
+[Leviathan et al., Fast Inference from Transformers via Speculative Decoding (ICML 2023)](https://proceedings.mlr.press/v202/leviathan23a.html).
+
+Phase F uses M40-LLM's CUDA Q8_0 layer-major verifier, prepared FFN
+layouts and dense KV transaction code. The measured result covers
+target verification through commit. Its research revisions and
+disposition are in the [integration ledger](../ledger.md#research-dispositions).
+
 ## Exact arithmetic and rollback
 
 The test at f86221ce807e01719c194597ada78e29345a44d2 used the 65-input

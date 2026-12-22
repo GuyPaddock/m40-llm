@@ -42,6 +42,14 @@ See the [qualification report](foundation/results.md) and
 Keep graph execution opt-in. The correctness checks qualify graph
 arithmetic on the supported path. They establish no speed benefit.
 
+The November 20 brief highlighted am17an's direct KV row reads for
+llama.cpp's unified cache. It motivated the separate M40-LLM idle
+compressed KV study. On that operator fixture, adding idle tokens to
+a second slot added no work to the active row, so the study closed
+the indexing proposal. [llama.cpp #32520](https://github.com/ggml-org/llama.cpp/pull/32520),
+[merged upstream revision](https://github.com/ggml-org/llama.cpp/commit/5b1ba66b59ef0e53d614ef525e6c1541855d3ca2),
+[November M40 results](https://github.com/GuyPaddock/m40-llm/blob/377bec468d51844a917648ab3700baa0ad8b4258/docs/experiments/2026-11-21-active-row-result/README.md).
+
 ## Native Q8 evidence
 
 The [Phase B results](native/results.md) qualify Qwen2.5-3B Q8_0

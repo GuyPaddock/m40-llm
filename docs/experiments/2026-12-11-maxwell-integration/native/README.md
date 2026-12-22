@@ -31,6 +31,10 @@ Verify both metadata orientations for embeddings, dedicated head priority,
 tied Q8 output and finite full logits. Test malformed real layouts through
 mapping, independently of the raw CUDA buffer contract.
 
+The technical report describes the model family. The Ollama blob
+identifies this Q8_0 fixture. [Qwen2.5 Technical Report (2024)](https://arxiv.org/abs/2412.15115),
+[Ollama Qwen2.5-3B Instruct Q8_0 blob](https://ollama.com/library/qwen2.5:3b-instruct-q8_0/blobs/4420ccb0f1d9).
+
 Require 252 Q8 projections and the tied head. Run the arithmetic prompt
 from 616d628cf3f01cec84987bac5f9a2e7ac5bf06e1 with an eight-token cap,
 automatic formatting, seed zero, top-k one, and a 2,048-position cache.

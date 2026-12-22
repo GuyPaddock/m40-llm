@@ -14,6 +14,11 @@ isolated 8,193-position operator ratio nor the untimed reference
 is evidence of a paired whole-request speedup. Retain the existing
 cache policy and context limit.
 
+Grouped-query attention is the model architecture for this comparison.
+Phase C ports M40-LLM's bounded dense head128 implementation.
+[Ainslie et al., GQA (EMNLP 2023)](https://aclanthology.org/2023.emnlp-main.298/),
+[M40-LLM kernel and regressions](https://github.com/GuyPaddock/m40-llm/commit/72a0b9939af7300a9a4a4d40e470dc84b10474eb).
+
 ## Full-output comparison
 
 On the Tesla M40, the cumulative port at

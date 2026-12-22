@@ -67,6 +67,19 @@ The archive carries the CUDA 12.9.86 `sm_52` build records, driver
 load. The warm alternating runs span 01:48–04:31 EST on December 20.
 The user's VM remained active.
 
+The October 23 research brief highlighted enriqxxx's
+`--prefill-budget-busy` proposal to cap prompt work while another
+client is decoding. It was the upstream engineering precedent for
+this fairness experiment. Sarathi-Serve
+provides the academic background for chunked prefill. [llama.cpp #30992](https://github.com/ggml-org/llama.cpp/pull/30992),
+[proposal revision](https://github.com/ggml-org/llama.cpp/commit/77f9d4dfb4dc130c5b1f28edd567ce3db6b67e4f),
+[Agrawal et al., Sarathi-Serve (OSDI 2024)](https://www.usenix.org/conference/osdi24/presentation/agrawal).
+
+The implementation carried into Phase H comes from M40-LLM's own
+16-position scheduler and lifecycle tests. Its scope is mixed buffered
+ticks with dense KV. [November scheduler](https://github.com/GuyPaddock/m40-llm/commit/092dcc4b5cccdb6afe5f525f26e9a0303dd8f7d0),
+[December integration](https://github.com/GuyPaddock/m40-llm/commit/4958e8ca1f766ce87084a87bb85198702c287182).
+
 See the [frozen protocol](README.md), [reproduction commands](replay.md),
 [raw evidence](fairness-evidence.tar.gz) and
 [checksum](fairness-evidence.sha256). The November scorer and the

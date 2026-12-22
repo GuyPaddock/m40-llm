@@ -11,6 +11,14 @@ No runtime source changed between these commits. See the [ledger](../ledger.md)
 for full provenance. Raw paths below are relative to the workspace directory
 `integration-1211/`.
 
+The checked tensor validation uses the GGUF spec for container alignment
+and tensor offsets and ggml's `block_q8_0` definition for the encoded
+weight layout. NVIDIA's CUDA 12.9 Runtime API is the reference for
+stream and transfer ordering. [GGUF specification](https://github.com/ggml-org/ggml/blob/cd6d2b75f5d3e4b2f3fe8e8fbc6c8b84ac80e74a/docs/gguf.md),
+[ggml Q8_0 block definition](https://github.com/ggml-org/llama.cpp/blob/775593b4b5dd531f7c80b028a4197d08a851a9a7/ggml/src/ggml-common.h),
+[CUDA API synchronization behavior](https://docs.nvidia.com/cuda/archive/12.9.0/cuda-runtime-api/api-sync-behavior.html),
+[CUDA stream synchronization behavior](https://docs.nvidia.com/cuda/archive/12.9.0/cuda-runtime-api/stream-sync-behavior.html).
+
 ## Compatibility
 
 **PASS for the combined test matrix.** CUDA 12.9.86 emitted sm_52 cubins.
@@ -72,6 +80,20 @@ the same state. In both cases tracked device bytes returned to their
 pre-session value. This is a lifetime check. It does not measure process
 peak. Leave `M40LLM_DECODE_GRAPH` off by default. No speed conclusion.
 
+The October 30 brief pointed to theIvanR's legacy cuBLAS and graph
+compatibility proposal, which reported tests on Kepler K40c GPUs.
+It motivated measuring graphs on legacy hardware. The Maxwell parity
+repair came from M40-LLM's October 31 dispatch follow-up and aligns
+attention arithmetic and fallback. [llama.cpp #30727](https://github.com/ggml-org/llama.cpp/pull/30727),
+[M40-LLM parity port](https://github.com/GuyPaddock/m40-llm/commit/fce893cd272b0e040071772839ae54ae0da7f889).
+
+Joel Agnel's shape-keyed graph cache, building on Lisiyuan233's
+proposal, is related work for workloads that repeatedly recapture
+graphs of different shapes. Phase A validated dispatch parity with
+the existing graph lifecycle. A shape-keyed cache would need its own
+recapture profile and qualification. [llama.cpp #31004](https://github.com/ggml-org/llama.cpp/pull/31004),
+[original proposal #28666](https://github.com/ggml-org/llama.cpp/pull/28666).
+
 ### Regression investigation
 
 The first combined attempt stopped at `forward_one_token_minimal_smoke`
@@ -89,6 +111,9 @@ tolerances and production defaults are unchanged.
 
 ### Retrieval smoke
 
+The model paper identifies the TinyLlama family. The validation fixtures
+and evidence identify the exact F16 artifact. [Zhang et al., TinyLlama (2024)](https://arxiv.org/abs/2401.02385).
+
 **INCONCLUSIVE for quality.** The two explicit TinyLlama runs in
 `a/serving-01/retrieval/{0,1}.log` executed both dense and direct
 FP16-K/Q4-V configurations with top-16 at target 64. Both nominal
@@ -101,6 +126,9 @@ The compressed allocation was 54,791,000 bytes against a dense 46,137,344.
 These are tracked KV bytes for this particular allocation.
 
 ### Gemma 4 text inference
+
+See the model report for the Gemma 4 architecture. The checks below
+cover the text-inference fixture. [Gemma 4 Technical Report (2026)](https://arxiv.org/abs/2607.02770).
 
 **PASS** for short greedy generation, limit rejection, metadata and the
 synthetic sliding-window test. In `a/serving-01/gemma`, both Q8_0

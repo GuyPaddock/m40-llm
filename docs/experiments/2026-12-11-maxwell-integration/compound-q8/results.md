@@ -86,6 +86,22 @@ Keep the shared lock and its full matrix reruns as additional controls.
 
 ## Provenance
 
+Shazeer defines the SwiGLU operation. Anujj's fused gate/up and GLU
+MMQ work in llama.cpp is the engineering precedent highlighted in the
+October 30 brief. The MoE extension builds on the earlier dense MMQ
+implementation. The brief used that precedent to investigate what
+additional fusion work remained in M40-LLM. [Shazeer, GLU Variants Improve Transformer (2020)](https://arxiv.org/abs/2002.05202v1),
+[dense MMQ #29948](https://github.com/ggml-org/llama.cpp/pull/29948),
+[MoE MMQ #31188](https://github.com/ggml-org/llama.cpp/pull/31188),
+[merged MoE revision](https://github.com/ggml-org/llama.cpp/commit/f5222f25c18da062ab2b8a2dbbfbf4feae398566).
+
+Phase E ports M40-LLM's single-row, dense Q8_0 implementation for
+Maxwell. The shared-scale kernel, joint packing, native accumulation
+order and joint-only ownership come from the local research revisions.
+[Packing](https://github.com/GuyPaddock/m40-llm/commit/4644d561d0c9c19bab322cb53276c2f5c96eb874),
+[kernel and arithmetic](https://github.com/GuyPaddock/m40-llm/commit/8a27df39f991bd9e07c6111a866907c43f0b3996),
+[joint-only ownership](https://github.com/GuyPaddock/m40-llm/commit/3e5221e73d47d69ed9cd8c1ae2b4591e5536a872).
+
 The [ledger](../ledger.md) pins the narrow ports. All serving and
 matrix runs used 3e5b850f3bbcad3c66dc305301206b6731b0294c with
 CUDA 12.9.86 sm_52, driver 580.196.07 and device
