@@ -251,6 +251,32 @@ Compressed KV-cache experiments are inspired by:
 The implementation does not attempt to reproduce either work exactly; both are
 used as design inspiration for M40-specific experiments.
 
+### Maxwell integration
+
+- **Dense prefill fairness.** Agrawal et al. describe chunked prefill in
+  Sarathi-Serve. Enriqxxx's proposal to cap prefill while clients are decoding
+  inspired M40-LLM's opt-in dense buffered scheduler.
+  [Sarathi-Serve (OSDI 2024)](https://www.usenix.org/conference/osdi24/presentation/agrawal),
+  [llama.cpp #30992](https://github.com/ggml-org/llama.cpp/pull/30992).
+- **Joint Q8_0 FFN.** Shazeer defines SwiGLU. Anujj's fused gate/up and GLU
+  work for dense and MoE matmuls in llama.cpp was an engineering precedent
+  for studying fusion in M40-LLM's single-row path.
+  [GLU Variants Improve Transformer (2020)](https://arxiv.org/abs/2002.05202v1),
+  [llama.cpp #29948](https://github.com/ggml-org/llama.cpp/pull/29948),
+  [llama.cpp #31188](https://github.com/ggml-org/llama.cpp/pull/31188).
+- **Dense long-context attention.** Ainslie et al. describe the grouped-query
+  attention architecture used by the opt-in head128 path.
+  [GQA (EMNLP 2023)](https://aclanthology.org/2023.emnlp-main.298/).
+- **Native Q8_0 loading.** The GGUF specification defines the file layout.
+  The ggml block definition specifies the Q8_0 weight representation.
+  [GGUF specification](https://github.com/ggml-org/ggml/blob/cd6d2b75f5d3e4b2f3fe8e8fbc6c8b84ac80e74a/docs/gguf.md),
+  [ggml Q8_0 block definition](https://github.com/ggml-org/llama.cpp/blob/775593b4b5dd531f7c80b028a4197d08a851a9a7/ggml/src/ggml-common.h).
+- **CUDA Graph parity.** A proposal by theIvanR for legacy cuBLAS and graph
+  compatibility prompted testing on older GPUs. The parity repair came from
+  M40-LLM's own graph dispatch study.
+  [llama.cpp #30727](https://github.com/ggml-org/llama.cpp/pull/30727),
+  [M40-LLM graph qualification](docs/experiments/2026-12-11-maxwell-integration/foundation/results.md#graph-arithmetic).
+
 ## Contributing
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md). Use Conventional Commits with a
