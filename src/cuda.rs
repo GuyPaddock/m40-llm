@@ -206,6 +206,51 @@ mod ffi {
             N: i32,
             K: i32,
         ) -> i32;
+        pub fn m40llm_q8_joint(
+            ctx: *mut M40llmCudaContext,
+            x: *const c_void,
+            scales: *const c_void,
+            words: *const c_void,
+            gate: *mut c_void,
+            up: *mut c_void,
+            hidden: *mut c_void,
+            n: i32,
+            k: i32,
+        ) -> i32;
+        pub fn m40llm_q8_greedy_token(
+            ctx: *mut M40llmCudaContext,
+            logits: *const c_void,
+            n: u32,
+            token: *mut c_void,
+        ) -> i32;
+        pub fn m40llm_q8_split_row(
+            ctx: *mut M40llmCudaContext,
+            x: *const c_void,
+            scales: *const c_void,
+            codes: *const c_void,
+            y: *mut c_void,
+            n: i32,
+            k: i32,
+            sync: i32,
+        ) -> i32;
+        pub fn m40llm_gemm_f32xq8_0_gguf_f32(
+            ctx: *mut M40llmCudaContext,
+            d_A_f32: *const c_void,
+            d_B_q8_0: *const c_void,
+            d_C_f32: *mut c_void,
+            M: i32,
+            N: i32,
+            K: i32,
+        ) -> i32;
+        pub fn m40llm_gemm_f32xq8_0_gguf_f32_async(
+            ctx: *mut M40llmCudaContext,
+            d_A_f32: *const c_void,
+            d_B_q8_0: *const c_void,
+            d_C_f32: *mut c_void,
+            M: i32,
+            N: i32,
+            K: i32,
+        ) -> i32;
         pub fn m40llm_gemm_f32xf32_f32_async(
             ctx: *mut M40llmCudaContext,
             d_A_f32: *const c_void,
@@ -370,6 +415,12 @@ mod ffi {
             rope_layout: u32,
         ) -> i32;
         pub fn m40llm_kvcache_reset(ctx: *mut M40llmCudaContext, kv: *mut M40llmKVCache) -> i32;
+        pub fn m40llm_kvcache_debug_read_length(
+            ctx: *mut M40llmCudaContext,
+            kv: *mut M40llmKVCache,
+            seq_id: u32,
+            out_length: *mut u32,
+        ) -> i32;
         pub fn m40llm_kvcache_debug_read_token(
             ctx: *mut M40llmCudaContext,
             kv: *mut M40llmKVCache,
@@ -775,6 +826,11 @@ unsafe impl Sync for DeviceBuffer {}
 
 #[cfg(feature = "cuda")]
 impl DeviceBuffer {
+    /// Context clones share ownership. A new context on the same GPU does not.
+    pub(crate) fn belongs_to(&self, ctx: &CudaContext) -> bool {
+        Arc::ptr_eq(&self.ctx.inner, &ctx.inner)
+    }
+
     #[track_caller]
     pub fn new_tagged(ctx: &CudaContext, bytes: usize, tag: &str) -> Result<Self> {
         let ptr = ctx.device_malloc_tagged(bytes, tag)?;
@@ -1474,9 +1530,14 @@ impl CudaContext {
         }
         Ok(())
     }
+    /// Copy host bytes and finish the default-stream transfer before returning.
+    /// The destination is ready for either nonblocking consumer stream on success.
+    ///
     /// # Safety
-    /// `dst_device` must be a valid, writable device pointer to at least `bytes` bytes on this context's device.
-    /// `src_host` must be a valid, readable host pointer to at least `bytes` bytes.
+    /// `dst_device` must be writable for `bytes` on this context's device and
+    /// not in use by another stream. Finish its prior producers and consumers first.
+    /// This call does not wait for nonblocking streams. `src_host` must be
+    /// readable for `bytes` until this call returns.
     pub unsafe fn memcpy_h2d(
         &self,
         dst_device: *mut c_void,
@@ -1490,6 +1551,7 @@ impl CudaContext {
             return Err(anyhow!("m40llm_memcpy_h2d failed: {rc}"));
         }
         crate::profile::record_h2d_copy("memcpy_h2d", bytes);
+        crate::profile::record_stream_sync("memcpy_h2d_completion");
         Ok(())
     }
     /// # Safety
@@ -1613,6 +1675,7 @@ impl CudaContext {
             if kv.is_null() {
                 return Err(anyhow::anyhow!("m40llm_kvcache_create returned null"));
             }
+            crate::profile::record_stream_sync("kvcache_initialization");
             Ok(kv)
         }
 
@@ -1661,6 +1724,7 @@ impl CudaContext {
                     "m40llm_kvcache_create_compressed returned null"
                 ));
             }
+            crate::profile::record_stream_sync("kvcache_initialization");
             Ok(kv)
         }
 
@@ -1848,6 +1912,219 @@ impl CudaContext {
         {
             let _ = (d_a_f32, d_b_f16, d_c_f32, m, n, k);
             Ok(())
+        }
+    }
+
+    /// # Safety
+    /// Keep the input (k floats), three distinct output buffers (n floats
+    /// each) and device planes alive through completion on prefill.
+    #[cfg(feature = "cuda")]
+    pub(crate) unsafe fn q8_joint(
+        &self,
+        x: *const c_void,
+        scales: &DeviceBuffer,
+        words: &DeviceBuffer,
+        outputs: [*mut c_void; 3],
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            n > 0 && (32..=4096).contains(&k) && k.is_multiple_of(32),
+            "invalid joint shape"
+        );
+        let blocks = n
+            .checked_mul(k / 32)
+            .ok_or_else(|| anyhow!("joint Q8 extent overflow"))?;
+        anyhow::ensure!(
+            scales.belongs_to(self)
+                && words.belongs_to(self)
+                && Some(scales.bytes()) == blocks.checked_mul(4)
+                && Some(words.bytes()) == blocks.checked_mul(64),
+            "invalid joint Q8 planes"
+        );
+        let [gate, up, hidden] = outputs;
+        let _guard = self.inner.lock.lock().unwrap();
+        let rc = ffi::m40llm_q8_joint(
+            self.inner.raw.as_ptr(),
+            x,
+            scales.as_ptr(),
+            words.as_ptr(),
+            gate,
+            up,
+            hidden,
+            i32::try_from(n)?,
+            i32::try_from(k)?,
+        );
+        anyhow::ensure!(rc == 0, "m40llm_q8_joint failed: {rc}");
+        record_async_kernel("q8_joint");
+        Ok(())
+    }
+
+    /// # Safety
+    /// Logits must contain n initialized floats ready on the prefill stream,
+    /// disjoint from the scratch word. A sentinel requests CPU sampling.
+    #[cfg(feature = "cuda")]
+    pub(crate) unsafe fn q8_greedy_token(
+        &self,
+        logits: *const c_void,
+        n: usize,
+        token: &DeviceBuffer,
+    ) -> Result<Option<u32>> {
+        anyhow::ensure!(
+            token.belongs_to(self) && token.bytes() == 4,
+            "invalid token buffer"
+        );
+        let n = u32::try_from(n)?;
+        {
+            let _g = self.inner.lock.lock().unwrap();
+            let rc =
+                ffi::m40llm_q8_greedy_token(self.inner.raw.as_ptr(), logits, n, token.as_mut_ptr());
+            if rc != 0 {
+                anyhow::bail!("m40llm_q8_greedy_token failed: {rc}");
+            }
+            record_async_kernel("q8_greedy_token");
+        }
+        self.synchronize_stream(CudaStream::Prefill)?;
+        let mut value = u32::MAX;
+        self.memcpy_d2h(std::ptr::addr_of_mut!(value).cast(), token.as_ptr(), 4)?;
+        anyhow::ensure!(value < n || value == u32::MAX, "invalid greedy token");
+        Ok((value != u32::MAX).then_some(value))
+    }
+
+    /// # Safety
+    /// The input and output are disjoint allocations of k and n floats
+    /// respectively, live through completion on the prefill stream.
+    #[cfg(feature = "cuda")]
+    pub(crate) unsafe fn q8_split_row(
+        &self,
+        x: *const c_void,
+        scales: &DeviceBuffer,
+        codes: &DeviceBuffer,
+        y: *mut c_void,
+        n: i32,
+        k: i32,
+        sync: bool,
+    ) -> Result<()> {
+        anyhow::ensure!(n > 0 && k > 0 && k % 32 == 0, "invalid split Q8 dimensions");
+        let blocks = (n as usize)
+            .checked_mul(k as usize / 32)
+            .ok_or_else(|| anyhow!("split Q8 extent overflow"))?;
+        anyhow::ensure!(
+            scales.belongs_to(self)
+                && codes.belongs_to(self)
+                && Some(scales.bytes()) == blocks.checked_mul(2)
+                && Some(codes.bytes()) == blocks.checked_mul(32),
+            "split Q8 plane mismatch"
+        );
+        let _g = self.inner.lock.lock().unwrap();
+        let rc = ffi::m40llm_q8_split_row(
+            self.inner.raw.as_ptr(),
+            x,
+            scales.as_ptr(),
+            codes.as_ptr(),
+            y,
+            n,
+            k,
+            sync.into(),
+        );
+        if rc != 0 {
+            anyhow::bail!("m40llm_q8_split_row failed: {rc}");
+        }
+        if sync {
+            record_sync_kernel("q8_split_row");
+        } else {
+            record_async_kernel("q8_split_row");
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// `d_b_q8_0` must be a GGUF Q8_0 tensor with logical shape [k, n], where
+    /// dimension 0 is fastest and Q8_0 blocks are laid out along K per column.
+    /// Provide nonoverlapping device buffers for m*k input floats,
+    /// n*ceil(k/32) complete 34-byte blocks aligned to two bytes, and
+    /// m*n output floats. Keep all buffers alive through completion.
+    pub unsafe fn gemm_f32xq8_0_gguf_f32(
+        &self,
+        d_a_f32: *const c_void,
+        d_b_q8_0: *const c_void,
+        d_c_f32: *mut c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+    ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            static GEMM_LOG: Once = Once::new();
+            log_gemm_backend_once(
+                &GEMM_LOG,
+                "m40llm_gemm_f32xq8_0_gguf_f32",
+                "CUDA fused GGUF Q8_0 dequant projection",
+            );
+            let _g = self.inner.lock.lock().unwrap();
+            let rc = ffi::m40llm_gemm_f32xq8_0_gguf_f32(
+                self.inner.raw.as_ptr(),
+                d_a_f32,
+                d_b_q8_0,
+                d_c_f32,
+                m,
+                n,
+                k,
+            );
+            if rc != 0 {
+                return Err(anyhow!("m40llm_gemm_f32xq8_0_gguf_f32 failed: {rc}"));
+            }
+            record_sync_kernel("gemm_f32xq8_0_gguf_f32");
+            Ok(())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (d_a_f32, d_b_q8_0, d_c_f32, m, n, k);
+            anyhow::bail!("Q8_0 projection requires CUDA")
+        }
+    }
+
+    /// # Safety
+    /// Enqueues fused GGUF Q8_0 dequant projection on the prefill stream without
+    /// synchronizing. Follow the buffer contract of [Self::gemm_f32xq8_0_gguf_f32]
+    /// and retain the buffers until the prefill stream completes.
+    pub unsafe fn gemm_f32xq8_0_gguf_f32_async(
+        &self,
+        d_a_f32: *const c_void,
+        d_b_q8_0: *const c_void,
+        d_c_f32: *mut c_void,
+        m: i32,
+        n: i32,
+        k: i32,
+    ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        {
+            static GEMM_LOG: Once = Once::new();
+            log_gemm_backend_once(
+                &GEMM_LOG,
+                "m40llm_gemm_f32xq8_0_gguf_f32_async",
+                "CUDA fused GGUF Q8_0 dequant projection async enqueue",
+            );
+            let _g = self.inner.lock.lock().unwrap();
+            let rc = ffi::m40llm_gemm_f32xq8_0_gguf_f32_async(
+                self.inner.raw.as_ptr(),
+                d_a_f32,
+                d_b_q8_0,
+                d_c_f32,
+                m,
+                n,
+                k,
+            );
+            if rc != 0 {
+                return Err(anyhow!("m40llm_gemm_f32xq8_0_gguf_f32_async failed: {rc}"));
+            }
+            record_async_kernel("gemm_f32xq8_0_gguf_f32");
+            Ok(())
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (d_a_f32, d_b_q8_0, d_c_f32, m, n, k);
+            anyhow::bail!("Q8_0 projection requires CUDA")
         }
     }
 
@@ -2849,12 +3126,23 @@ impl CudaContext {
 #[cfg(feature = "cuda")]
 impl Drop for CudaContextInner {
     fn drop(&mut self) {
-        // Free tracked weights if present to avoid device memory leak
-        if let Ok(inner) = self.weights_ptr.get_mut() {
-            if let Some(ptr) = inner.take() {
-                unsafe {
-                    let _ = ffi::m40llm_device_free(self.raw.as_ptr(), ptr.as_ptr());
+        let weights = self
+            .weights_ptr
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(ptr) = weights.take() {
+            let rc = unsafe { ffi::m40llm_device_free(self.raw.as_ptr(), ptr.as_ptr()) };
+            if rc == 0 {
+                let allocations = self
+                    .alloc_map
+                    .get_mut()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(info) = allocations.remove(&ptr.as_ptr()) {
+                    TOTAL_DEVICE_BYTES.fetch_sub(info.size, Ordering::SeqCst);
                 }
+                crate::profile::record_device_free("context.weights");
+            } else {
+                eprintln!("[cuda] context weight cleanup failed: rc={rc}");
             }
         }
         // SAFETY: raw was constructed from a non-null FFI pointer and is only freed here when Arc count drops to 0
@@ -2918,6 +3206,31 @@ impl KVCache {
     pub fn max_batch_size(&self) -> u32 {
         self.inner.max_batch_size
     }
+    /// Drain both producer streams and read a physical layer/sequence slot's
+    /// device length. Debug-only host visibility, never a warm decode dependency.
+    #[cfg(feature = "cuda")]
+    pub fn debug_sequence_length(&self, ctx: &CudaContext, physical_slot: u32) -> Result<u32> {
+        anyhow::ensure!(
+            physical_slot < self.max_batch_size(),
+            "invalid KV debug slot"
+        );
+        let _guard = ctx.inner.lock.lock().unwrap();
+        let mut length = 0;
+        let rc = unsafe {
+            ffi::m40llm_kvcache_debug_read_length(
+                ctx.inner.raw.as_ptr(),
+                self.inner.raw.as_ptr(),
+                physical_slot,
+                &mut length,
+            )
+        };
+        anyhow::ensure!(rc == 0, "m40llm_kvcache_debug_read_length failed: {rc}");
+        crate::profile::record_stream_sync("kv_debug_length_decode");
+        crate::profile::record_stream_sync("kv_debug_length_prefill");
+        crate::profile::record_d2h_copy("kv_debug_length", 4);
+        Ok(length)
+    }
+
     pub fn max_seq_len(&self) -> u32 {
         self.inner.max_seq_len
     }
@@ -4011,9 +4324,9 @@ impl KVCache {
 
     /// # Safety
     /// Enqueues GQA last-token attention on the decode stream using a
-    /// device-resident `seq_len` parameter. The initial implementation uses the
-    /// generic attention kernel so graph replay can vary sequence length without
-    /// host-updated kernel parameters.
+    /// device-resident `seq_len` parameter. Graph replay uses the ordinary
+    /// reduction for the active head shape and length, including the fallback
+    /// above 8192 tokens.
     pub unsafe fn attention_last_token_f32_gqa_seq_len_dev_async(
         &self,
         ctx: &CudaContext,

@@ -131,6 +131,8 @@ fn make_model_with_layer(
         forward_workspace: std::sync::Mutex::new(None),
         #[cfg(feature = "cuda")]
         materialized_weights: std::sync::Mutex::new(std::collections::HashMap::new()),
+        #[cfg(feature = "cuda")]
+        q8_execution: Default::default(),
         device_tensors,
         weights_len: 0,
         #[cfg(feature = "cuda")]
@@ -511,5 +513,109 @@ fn kv_layer_sequence_append_uses_distinct_physical_slots() -> Result<()> {
         lm.cuda.device_free(d_k)?;
         lm.cuda.device_free(d_v)?;
     }
+    Ok(())
+}
+
+/// Both projections consume the same hidden width before the SwiGLU product.
+#[test]
+#[cfg_attr(all(feature = "cuda", nvcc), ignore = "requires CUDA hardware")]
+fn reject_nonzero_gate_width_mismatch() -> Result<()> {
+    let mut model = make_model_with_layer(0, 32, 64, true)?;
+    model
+        .device_tensors
+        .get_mut("layers.0.feed_forward.w3.weight")
+        .unwrap()
+        .shape[1] = 63;
+    let error = model.map_standard_layer(0).unwrap_err();
+    assert!(error.to_string().contains("w_gate"), "{error:#}");
+    Ok(())
+}
+
+/// An extra dimension must not be silently discarded by the projection mapper.
+#[test]
+#[cfg_attr(all(feature = "cuda", nvcc), ignore = "requires CUDA hardware")]
+fn reject_rank_three_projection() -> Result<()> {
+    let mut model = make_model_with_layer(0, 32, 64, true)?;
+    model
+        .device_tensors
+        .get_mut("layers.0.attention.wq.weight")
+        .unwrap()
+        .shape
+        .push(2);
+    let error = model.map_standard_layer(0).unwrap_err();
+    assert!(error.to_string().contains("wq"), "{error:#}");
+    Ok(())
+}
+
+/// Each projection has its own block stride, including the wider down input.
+#[test]
+#[cfg_attr(all(feature = "cuda", nvcc), ignore = "requires CUDA hardware")]
+fn map_q8_projections_checks_all_seven_layouts() -> Result<()> {
+    let mut model = make_model_with_layer(0, 32, 64, true)?;
+    let mut count = 0;
+    for (name, view) in &mut model.device_tensors {
+        if name.starts_with("layers.") && view.shape.len() == 2 {
+            view.dtype = GgmlDType::Q8_0;
+            view.nbytes = (view.shape[0] as usize / 32) * 34 * view.shape[1] as usize;
+            count += 1;
+        }
+    }
+    assert_eq!(count, 7);
+    let layer = model.map_standard_layer(0)?;
+    assert_eq!(layer.wq.dtype, GgmlDType::Q8_0);
+    assert_eq!(layer.w_down.nbytes, 2 * 34 * 32);
+    let name = "layers.0.feed_forward.w2.weight";
+    model.device_tensors.get_mut(name).unwrap().nbytes -= 1;
+    let err = model.map_standard_layer(0).unwrap_err();
+    assert!(err.to_string().contains("w_down"), "{err:#}");
+    let down = model.device_tensors.get_mut(name).unwrap();
+    down.nbytes += 1;
+    down.byte_offset = 1;
+    let err = model.map_standard_layer(0).unwrap_err();
+    assert!(err.to_string().contains("aligned offset"), "{err:#}");
+    Ok(())
+}
+
+/// A flat total of 1,024 elements does not make sixty-four 16-wide columns valid blocks.
+#[test]
+#[cfg_attr(all(feature = "cuda", nvcc), ignore = "requires CUDA hardware")]
+fn reject_incomplete_q8_projection_columns() -> Result<()> {
+    let mut model = make_model_with_layer(0, 16, 64, true)?;
+    let gate = model
+        .device_tensors
+        .get_mut("layers.0.feed_forward.w3.weight")
+        .unwrap();
+    gate.dtype = GgmlDType::Q8_0;
+    gate.nbytes = 32 * 34;
+    let err = model.map_standard_layer(0).unwrap_err();
+    assert!(err.to_string().contains("divisible by 32"), "{err:#}");
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(all(feature = "cuda", nvcc), ignore = "requires CUDA hardware")]
+fn reject_invalid_q8_heads_even_when_an_alternative_exists() -> Result<()> {
+    let mut model = make_model_with_layer(0, 32, 64, true)?;
+    let tok = model
+        .device_tensors
+        .get_mut("tok_embeddings.weight")
+        .unwrap();
+    tok.shape = vec![32, 1024];
+    tok.dtype = GgmlDType::Q8_0;
+    tok.nbytes = 34 * 1024;
+    let head = model.device_tensors.get_mut("output.weight").unwrap();
+    head.dtype = GgmlDType::Q8_0;
+    head.nbytes = 34 * 1024 - 1;
+    let err = model.map_lm_head().unwrap_err();
+    assert!(err.to_string().contains("output.weight"), "{err:#}");
+    model.device_tensors.remove("output.weight");
+    assert!(model.map_lm_head()?.4);
+    model
+        .device_tensors
+        .get_mut("tok_embeddings.weight")
+        .unwrap()
+        .byte_offset = 1;
+    let err = model.map_lm_head().unwrap_err();
+    assert!(err.to_string().contains("aligned offset"), "{err:#}");
     Ok(())
 }

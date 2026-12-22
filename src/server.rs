@@ -21,10 +21,10 @@ use crate::generate::{
     decode_generated_text, generate_text, prepare_prompt, sampler_from_options, sanitize_output,
     GenerateOptions, PromptFormat,
 };
-#[cfg(not(feature = "cuda"))]
-use crate::gguf::GgmlDType;
 use crate::infer::LoadedModel;
-use crate::kv_compression::{KvCompressionConfig, ScopedRuntimeConfig};
+use crate::kv_compression::KvCompressionConfig;
+#[cfg(feature = "cuda")]
+use crate::kv_compression::ScopedRuntimeConfig;
 use crate::tokenizer::Tokenizer;
 #[cfg(feature = "cuda")]
 use anyhow::Context;
@@ -33,7 +33,20 @@ use axum::http::{header::CONTENT_TYPE, HeaderName, HeaderValue, StatusCode};
 use tower_http::{cors::CorsLayer, set_header::SetResponseHeaderLayer};
 
 #[cfg(feature = "cuda")]
-type SchedulerResult = std::result::Result<GenerateResponse, String>;
+mod scheduler_metrics;
+#[cfg(feature = "cuda")]
+use scheduler_metrics::{SampleClock, SchedulerMetrics};
+
+#[cfg(feature = "cuda")]
+type SchedulerResult = std::result::Result<SchedulerResponse, String>;
+
+#[cfg(feature = "cuda")]
+#[derive(serde::Serialize)]
+struct SchedulerResponse {
+    output: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metrics: Option<SchedulerMetrics>,
+}
 
 #[cfg(feature = "cuda")]
 #[derive(Clone)]
@@ -183,7 +196,7 @@ fn log_top_logits(logits: &[f32], k: usize) {
 async fn scheduler_generate(
     state: Arc<AppState>,
     req: GenerateRequest,
-) -> std::result::Result<GenerateResponse, (StatusCode, Json<ErrorResponse>)> {
+) -> std::result::Result<SchedulerResponse, (StatusCode, Json<ErrorResponse>)> {
     let handle = state
         .decode_scheduler
         .get_or_init(|| async { DecodeSchedulerHandle::start(state.clone()) })
@@ -211,6 +224,8 @@ struct DecodeSchedulerRequest {
     stopping: StoppingCriteria,
     tokenizer: Tokenizer,
     respond_to: Option<tokio::sync::oneshot::Sender<SchedulerResult>>,
+    capture_metrics: bool,
+    sample_clock: Option<SampleClock>,
 }
 
 #[cfg(feature = "cuda")]
@@ -233,6 +248,11 @@ impl DecodeSchedulerRequest {
         request_id: crate::decode_batch::DecodeRequestId,
         req: GenerateRequest,
     ) -> Result<Self> {
+        let sample_clock = (std::env::var("M40LLM_RESEARCH_TOKEN_TIMINGS").as_deref() == Ok("1"))
+            .then(SampleClock::new)
+            .transpose()?;
+        let capture_metrics = sample_clock.is_some()
+            || std::env::var("M40LLM_RESEARCH_GENERATION_METRICS").as_deref() == Ok("1");
         let sequence_lease = lease_decode_sequence(state).map_err(|(_, Json(err))| {
             anyhow::anyhow!("decode sequence lease failed: {}", err.error)
         })?;
@@ -286,6 +306,8 @@ impl DecodeSchedulerRequest {
             stopping,
             tokenizer,
             respond_to: None,
+            capture_metrics,
+            sample_clock,
         })
     }
 
@@ -298,19 +320,34 @@ impl DecodeSchedulerRequest {
     }
 
     fn step(&mut self) -> Result<DecodeSchedulerStep> {
+        self.step_through(self.ids.len())
+    }
+
+    /// Advance through an absolute prefix and sample after the full prompt.
+    fn step_through(&mut self, input_end: usize) -> Result<DecodeSchedulerStep> {
         if self.stopping.should_stop(&self.generated) {
             return Ok(DecodeSchedulerStep::Complete);
         }
+        anyhow::ensure!(
+            self.session.processed_len() < input_end && input_end <= self.ids.len(),
+            "invalid scheduler prefix"
+        );
         let _kv_runtime_guard = ScopedRuntimeConfig::new(self.session.kv_compression().clone());
         let logits = self
             .session
-            .logits_for_ids(&self.ids, |logits| log_top_logits(logits, 8))?;
+            .logits_for_ids(&self.ids[..input_end], |logits| log_top_logits(logits, 8))?;
         if logits.is_empty() {
             anyhow::bail!("logits_fn returned empty logits");
+        }
+        if input_end < self.prompt_token_len {
+            return Ok(DecodeSchedulerStep::Continue);
         }
         let next = self.sampler.sample(&logits)? as u32;
         self.ids.push(next);
         self.generated.push(next);
+        if let Some(clock) = &mut self.sample_clock {
+            clock.record();
+        }
         if std::env::var("M40LLM_DECODE_LOG").ok().as_deref() == Some("1") {
             let text = self
                 .tokenizer
@@ -349,9 +386,8 @@ impl DecodeSchedulerRequest {
 
     fn is_pending_prefill(&self) -> bool {
         self.session.can_forward()
-            && self.session.processed_len() == 0
+            && self.session.processed_len() < self.prompt_token_len
             && self.generated.is_empty()
-            && !self.ids.is_empty()
             && !self.stopping.should_stop(&self.generated)
     }
 
@@ -386,6 +422,9 @@ impl DecodeSchedulerRequest {
         let next = self.sampler.sample(&logits)? as u32;
         self.ids.push(next);
         self.generated.push(next);
+        if let Some(clock) = &mut self.sample_clock {
+            clock.record();
+        }
         if std::env::var("M40LLM_DECODE_LOG").ok().as_deref() == Some("1") {
             let text = self
                 .tokenizer
@@ -416,6 +455,9 @@ impl DecodeSchedulerRequest {
         let next = self.sampler.sample(&logits)? as u32;
         self.ids.push(next);
         self.generated.push(next);
+        if let Some(clock) = &mut self.sample_clock {
+            clock.record();
+        }
         if std::env::var("M40LLM_DECODE_LOG").ok().as_deref() == Some("1") {
             let text = self
                 .tokenizer
@@ -436,7 +478,17 @@ impl DecodeSchedulerRequest {
     fn send_complete(mut self) {
         let result = decode_generated_text(&self.tokenizer, &self.ids, self.prompt_token_len)
             .map(|text| sanitize_output(&text))
-            .map(|output| GenerateResponse { output })
+            .map(|output| SchedulerResponse {
+                output,
+                metrics: self.capture_metrics.then(|| {
+                    SchedulerMetrics::finish(
+                        self.prompt_token_len,
+                        &self.generated,
+                        &self.stopping,
+                        self.sample_clock.take(),
+                    )
+                }),
+            })
             .map_err(|err| err.to_string());
         self.send_result(result);
     }
@@ -515,7 +567,7 @@ fn scheduler_can_use_batched_prefill(
     }
     if !requests
         .iter()
-        .all(DecodeSchedulerRequest::is_pending_prefill)
+        .all(|request| request.is_pending_prefill() && request.session.processed_len() == 0)
     {
         log_batch_prefill_fallback("not all active requests are pending prompt prefill");
         return false;
@@ -609,6 +661,7 @@ fn process_scheduler_batch_tick(
     state: &AppState,
     current_requests: Vec<DecodeSchedulerRequest>,
     active: &mut VecDeque<DecodeSchedulerRequest>,
+    chunk_dense_prefill: bool,
 ) {
     let (prefill_requests, decode_requests, complete_requests) =
         split_scheduler_requests(current_requests);
@@ -625,7 +678,25 @@ fn process_scheduler_batch_tick(
     }
 
     if !prefill_requests.is_empty() {
-        if scheduler_can_use_batched_prefill(state, &prefill_requests) {
+        if chunk_dense_prefill && !decode_requests.is_empty() {
+            const MAX_POSITIONS: usize = 16;
+            let mut pending = prefill_requests.into_iter();
+            if let Some(mut request) = pending.next() {
+                active.extend(pending);
+                let start = request.session.processed_len();
+                let end = (start + MAX_POSITIONS).min(request.prompt_token_len);
+                crate::profile::record_launch("server_scheduler_dense_prefill_chunk_tick");
+                let result = request.step_through(end);
+                if let (Ok(_), Some(clock)) = (&result, &mut request.sample_clock) {
+                    clock.record_prefill_chunk(end - start);
+                }
+                match result {
+                    Ok(DecodeSchedulerStep::Continue) => active.push_back(request),
+                    Ok(DecodeSchedulerStep::Complete) => request.send_complete(),
+                    Err(err) => request.send_error(err),
+                }
+            }
+        } else if scheduler_can_use_batched_prefill(state, &prefill_requests) {
             process_scheduler_prefill_tick(state, prefill_requests, active);
         } else {
             for mut request in prefill_requests {
@@ -716,6 +787,8 @@ async fn decode_scheduler_loop(
     state: Arc<AppState>,
     mut rx: mpsc::Receiver<DecodeSchedulerCommand>,
 ) {
+    let chunk_dense_prefill = !state.kv_compression.mode.is_enabled()
+        && std::env::var("M40LLM_RESEARCH_DENSE_PREFILL_CHUNKS").as_deref() == Ok("1");
     let mut next_request_id: crate::decode_batch::DecodeRequestId = 1;
     let mut active: VecDeque<DecodeSchedulerRequest> = VecDeque::new();
 
@@ -759,7 +832,12 @@ async fn decode_scheduler_loop(
             let _generation_guard = state.generation_lock.lock().await;
 
             let current_requests: Vec<DecodeSchedulerRequest> = active.drain(..).collect();
-            process_scheduler_batch_tick(&state, current_requests, &mut active);
+            process_scheduler_batch_tick(
+                &state,
+                current_requests,
+                &mut active,
+                chunk_dense_prefill,
+            );
         }
 
         tokio::task::yield_now().await;
@@ -1182,62 +1260,11 @@ async fn generate(
 
             #[cfg(not(feature = "cuda"))]
             {
-                use half::f16;
                 use std::ffi::c_void;
                 // Build hidden state from embeddings row (F16 -> F32) for the last token, then compute host logits
                 let tok_id = *ids.last().ok_or_else(|| anyhow::anyhow!("empty ids"))? as usize;
-                let tok = embed_names
-                    .iter()
-                    .find_map(|n| model.device_tensors.get(*n))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("missing embeddings tensor (tried common names)")
-                    })?;
-                if tok.shape.len() != 2 {
-                    return Err(anyhow::anyhow!("embeddings must be [vocab, d_model]"));
-                }
-                let vocab = tok.shape[0] as usize;
-                if tok_id >= vocab {
-                    return Err(anyhow::anyhow!(format!(
-                        "token id {} out of range (vocab={})",
-                        tok_id, vocab
-                    )));
-                }
-                let d_model = tok.shape[1] as usize;
-                let mut hidden = vec![0f32; d_model];
-                match tok.dtype {
-                    GgmlDType::F16 => {
-                        let row_bytes = d_model * 2;
-                        let off = tok.byte_offset as usize + tok_id * row_bytes;
-                        let row = &model.host_weights[off..off + row_bytes];
-                        for i in 0..d_model {
-                            let lo = row[2 * i] as u16;
-                            let hi = row[2 * i + 1] as u16;
-                            hidden[i] = f16::from_bits(lo | (hi << 8)).to_f32();
-                        }
-                    }
-                    GgmlDType::Q8_0 => {
-                        const Q8_0_BLOCK: usize = 32;
-                        const Q8_0_BLOCK_BYTES: usize = 34;
-                        let blocks = d_model.div_ceil(Q8_0_BLOCK);
-                        let row_bytes = blocks * Q8_0_BLOCK_BYTES;
-                        let off = tok.byte_offset as usize + tok_id * row_bytes;
-                        let row = &model.host_weights[off..off + row_bytes];
-                        for i in 0..d_model {
-                            let blk = i / Q8_0_BLOCK;
-                            let idx = i % Q8_0_BLOCK;
-                            let base = blk * Q8_0_BLOCK_BYTES;
-                            let d_bits = u16::from_le_bytes([row[base], row[base + 1]]);
-                            let d = f16::from_bits(d_bits).to_f32();
-                            let q = row[base + 2 + idx] as i8 as f32;
-                            hidden[i] = d * q;
-                        }
-                    }
-                    _ => {
-                        return Err(anyhow::anyhow!(
-                            "unsupported embeddings dtype for host path"
-                        ))
-                    }
-                }
+                let tok = tok_opt.ok_or_else(|| anyhow::anyhow!("missing token embeddings"))?;
+                let hidden = model.host_embedding(tok, tok_id)?;
                 let logits = unsafe { model.logits_from_hidden(hidden.as_ptr() as *const c_void) }?;
                 Ok(logits)
             }
@@ -1426,3 +1453,6 @@ async fn generate(
     );
     Ok(Json(GenerateResponse { output: text }).into_response())
 }
+
+#[cfg(all(test, feature = "cuda", nvcc))]
+mod prefill_chunk_tests;

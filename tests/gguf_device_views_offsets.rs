@@ -170,7 +170,7 @@ fn gguf_device_views_quantized_overflow_detected() {
         write_le_u64(&mut f, 0);
 
         // Intentionally short: need 18 bytes for one block
-        f.write_all(&vec![0u8; 10]).unwrap();
+        f.write_all(&[0u8; 10]).unwrap();
         f.flush().unwrap();
     }
 
@@ -203,7 +203,7 @@ fn gguf_device_views_q5_1_overflow_detected() {
         write_le_u64(&mut f, 0);
 
         // Provide fewer than the required 36 bytes for one block
-        f.write_all(&vec![0u8; 24]).unwrap();
+        f.write_all(&[0u8; 24]).unwrap();
         f.flush().unwrap();
     }
 
@@ -236,7 +236,7 @@ fn gguf_device_views_misaligned_offset_rejected() {
         write_le_u64(&mut f, 2); // misaligned
 
         // Data region long enough but offset is misaligned
-        f.write_all(&vec![0u8; 8]).unwrap();
+        f.write_all(&[0u8; 8]).unwrap();
         f.flush().unwrap();
     }
 
@@ -267,7 +267,7 @@ fn gguf_device_views_unknown_dtype_rejected() {
         write_le_u64(&mut f, 0);
 
         // Supply some bytes; loader should fail before size checks
-        f.write_all(&vec![0u8; 16]).unwrap();
+        f.write_all(&[0u8; 16]).unwrap();
         f.flush().unwrap();
     }
 
@@ -300,7 +300,7 @@ fn gguf_device_views_offset_beyond_end_rejected() {
         write_le_u64(&mut f, 4); // offset exactly at end of 4-byte data region
 
         // Provide 4 bytes only; offset==len should be rejected
-        f.write_all(&vec![0u8; 4]).unwrap();
+        f.write_all(&[0u8; 4]).unwrap();
         f.flush().unwrap();
     }
 
@@ -333,7 +333,7 @@ fn gguf_device_views_f16_misaligned_offset_rejected() {
         write_le_u64(&mut f, 1); // misaligned for F16
 
         // Data region long enough but offset is misaligned
-        f.write_all(&vec![0u8; 4]).unwrap();
+        f.write_all(&[0u8; 4]).unwrap();
         f.flush().unwrap();
     }
 
@@ -367,7 +367,7 @@ fn gguf_device_views_end_overflow_from_offset_rejected() {
         write_le_u64(&mut f, offset);
 
         // Only 10 bytes in data region => overflow relative to offset
-        f.write_all(&vec![0u8; 10]).unwrap();
+        f.write_all(&[0u8; 10]).unwrap();
         f.flush().unwrap();
     }
 
@@ -401,7 +401,7 @@ fn gguf_device_views_quantized_offset_overflow_rejected() {
         write_le_u64(&mut f, offset);
 
         // Provide less than offset + required 292 bytes
-        f.write_all(&vec![0u8; 200]).unwrap();
+        f.write_all(&[0u8; 200]).unwrap();
         f.flush().unwrap();
     }
 

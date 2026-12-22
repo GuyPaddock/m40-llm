@@ -44,6 +44,63 @@ batched decode path before touching persistent decode or large-model fused-dequa
 - Update this file (`AGENTS.md`) as you complete high-level tasks. 
 
 ## Current Progress
+- The final Maxwell integration passed the host and four CUDA matrices,
+  configured TinyLlama retrieval, Gemma 4 controls and all seven matched
+  serving comparisons. Keep the original default cache policy. Use the
+  [final evidence and replay](docs/experiments/2026-12-11-maxwell-integration/final/README.md).
+- Phase H qualified bounded dense buffered prefill with its flag off by
+  default. Keep partial prompts out of whole-prefix packing. The worst
+  short-client stall fell while median token gap and medium TTFT rose.
+  See the [fairness study](docs/experiments/2026-12-11-maxwell-integration/prefill-fairness/results.md).
+- Dense and compressed KV constructors drain setup before returning
+  buffers to nonblocking streams. The first-append failure reproduced on
+  pinned `main`, and the historical repair passed both cuBLAS modes.
+  See the [initialization evidence](docs/experiments/2026-12-11-maxwell-integration/prefill-fairness/kv-initialization.md).
+- The existing packed prefill attention now separates the shared
+  softmax maximum read from denominator scratch reuse. Both head
+  widths passed the multiwarp regression. Preserve the dispatch
+  defaults and keep the
+  [packed repair evidence](docs/experiments/2026-12-11-maxwell-integration/prefill-fairness/packed-parity.md).
+- Phase F matched all verifier state but improved complete verification
+  by only 1.54% against the fastest exact control. Keep the verifier
+  on research and defer Phase G copy-only CLI work under the 5% gate.
+  Phase H is independent. See the
+  [verifier disposition](docs/experiments/2026-12-11-maxwell-integration/verification/results.md).
+- Phase E qualified the [joint-only Q8 FFN](docs/experiments/2026-12-11-maxwell-integration/compound-q8/results.md)
+  for ordinary single rows on the tested Qwen geometry. Keep the
+  original GGUF and require split down preparation. Leave the joint
+  kernel off by default. Keep duplicate gate/up storage and packed
+  attention on research. For verification, preserve the single-row
+  accumulation order and check rollback before any speed claims.
+- Phase D qualified two independent Q8 opt-ins and repaired general
+  pageable upload completion. Preserve the synchronous transfer contract
+  for immediate readers on both nonblocking streams. See the
+  [prior evidence audit](docs/experiments/2026-12-11-maxwell-integration/prepared-q8/uploads.md).
+  New CUDA LoadedModel literals require q8_execution: Default::default().
+  Keep prepared vocabulary out of stable dispatch. Use the
+  [corrected results](docs/experiments/2026-12-11-maxwell-integration/prepared-q8/results.md)
+  as the prepared-down control.
+- Phase C qualified M40LLM_LONG_CONTEXT_ATTENTION=1 for dense head128
+  last-token attention at 8,193 through 8,448 positions. Both complete
+  traces matched the independent scalar oracle. Keep the default off
+  and retain the ordinary timeout as censored. See the
+  [cumulative checks](docs/experiments/2026-12-11-maxwell-integration/long-context/results.md).
+- Maxwell integration Phase B has native Q8_0 projection and head support.
+  The Qwen2.5-3B canary passed on the M40 in both cache modes with and
+  without cuBLAS. The short serving comparison preserved the 512
+  greedy IDs across cache modes. Dense gained 4.71% in confirmation
+  and used 281 MiB more peak process memory. Keep the defaults.
+  See [results and replay](docs/experiments/2026-12-11-maxwell-integration/native/results.md).
+  Keep the historical no-BOS inputs separate from normal raw requests.
+  Preserve the whole-block FP32 accumulation order described in the
+  [forward notes](docs/minimal_forward.md) when evaluating prepared Q8.
+- Maxwell integration Phase A qualified checked GGUF layouts, both Q8
+  history scale barriers and opt-in graph arithmetic on the M40. Run
+  graph checks with and without cuBLAS. Native F16 capture falls back
+  after a rejected synchronization. Use the shared workspace GPU lock.
+  [Results and reproduction](docs/experiments/2026-12-11-maxwell-integration/foundation/results.md)
+  include four CUDA configurations, CPU tests, real model controls and
+  separate default and dense serving comparisons.
 - Completed: warm/cold benchmark mode names, launch/sync/allocation/copy counter
   instrumentation, per-forward-operation profile counter deltas, HTTP generation
   serialization, and a shared CUDA `DecodeSession` for CLI/server decode with

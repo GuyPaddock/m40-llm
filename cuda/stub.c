@@ -82,6 +82,30 @@ int m40llm_gemm_f32xf16_gguf_f32(M40llmCudaContext* ctx, const void* d_A_f32, co
     (void)ctx; (void)d_A_f32; (void)d_B_f16; (void)d_C_f32; (void)M; (void)N; (void)K; return -1;
 }
 
+int m40llm_q8_joint(M40llmCudaContext* ctx, const float* x, const void* scales,
+    const void* words, float* gate, float* up, float* hidden, int n, int k) {
+    (void)ctx; (void)x; (void)scales; (void)words; (void)gate; (void)up;
+    (void)hidden; (void)n; (void)k; return -1;
+}
+
+int m40llm_q8_greedy_token(M40llmCudaContext* ctx, const float* logits, unsigned n, unsigned* token) {
+    (void)ctx; (void)logits; (void)n; (void)token; return -1;
+}
+
+int m40llm_q8_split_row(M40llmCudaContext* ctx, const float* x, const void* scales,
+    const int8_t* codes, float* y, int n, int k, int sync) {
+    (void)ctx; (void)x; (void)scales; (void)codes; (void)y;
+    (void)n; (void)k; (void)sync; return -1;
+}
+
+int m40llm_gemm_f32xq8_0_gguf_f32(M40llmCudaContext* ctx, const void* d_A_f32, const void* d_B_q8_0, void* d_C_f32, int M, int N, int K) {
+    (void)ctx; (void)d_A_f32; (void)d_B_q8_0; (void)d_C_f32; (void)M; (void)N; (void)K; return -1;
+}
+
+int m40llm_gemm_f32xq8_0_gguf_f32_async(M40llmCudaContext* ctx, const void* d_A_f32, const void* d_B_q8_0, void* d_C_f32, int M, int N, int K) {
+    (void)ctx; (void)d_A_f32; (void)d_B_q8_0; (void)d_C_f32; (void)M; (void)N; (void)K; return -1;
+}
+
 int m40llm_gemm_f32xf32_f32(M40llmCudaContext* ctx, const void* d_A_f32, const void* d_B_f32_colmajor_nt, void* d_C_f32, int M, int N, int K) {
     (void)ctx; (void)d_A_f32; (void)d_B_f32_colmajor_nt; (void)d_C_f32; (void)M; (void)N; (void)K; return -1;
 }
@@ -193,6 +217,11 @@ int m40llm_kvcache_append_token_f32_rope_k_position_dev_layout_async(M40llmCudaC
 int m40llm_kvcache_reset(M40llmCudaContext* ctx, M40llmKVCache* kv) {
     (void)ctx; (void)kv; return -1;
 }
+int m40llm_kvcache_debug_read_length(M40llmCudaContext* ctx, M40llmKVCache* kv,
+    uint32_t seq_id, uint32_t* out_length) {
+    (void)ctx; (void)kv; (void)seq_id; (void)out_length; return -99;
+}
+
 int m40llm_kvcache_debug_read_token(M40llmCudaContext* ctx, M40llmKVCache* kv, uint32_t seq_id, uint32_t token, void* out_k_host, void* out_v_host) {
     (void)ctx; (void)kv; (void)seq_id; (void)token; (void)out_k_host; (void)out_v_host; return -1;
 }

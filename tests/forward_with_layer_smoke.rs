@@ -9,10 +9,8 @@ use m40_llm::cuda::CudaStream;
 use m40_llm::decode_session::DecodeSession;
 use m40_llm::gguf::{GgmlDType, GgufModel, GgufScalar, GgufTensor, GgufValue};
 use m40_llm::infer::LoadedModel;
-#[cfg(have_cublas)]
-use m40_llm::kv_compression::ScopedRuntimeConfig;
 use m40_llm::kv_compression::{
-    set_runtime_config, KvCompressMode, KvCompressionConfig, KvRepresentativePolicy,
+    KvCompressMode, KvCompressionConfig, KvRepresentativePolicy, ScopedRuntimeConfig,
 };
 use m40_llm::profile;
 use std::ffi::c_void;
@@ -29,6 +27,7 @@ fn halves_from_f32(vals: &[f32]) -> Vec<u8> {
 
 #[test]
 fn forward_one_token_with_layer_smoke() -> Result<()> {
+    let _dense = ScopedRuntimeConfig::new(KvCompressionConfig::dense_reference());
     let ctx = match cuda_env::ctx_m40_or_skip() {
         Some(ctx) => ctx,
         None => return Ok(()),
@@ -208,7 +207,6 @@ fn forward_one_token_with_layer_smoke() -> Result<()> {
     }
     unsafe {
         lm.forward_one_token_with_layer(d_x as *const c_void, 0, 1, 1, d_out)?;
-        lm.load_token_embedding_f16_to_f32(0, d_x)?;
     }
     let bytes_after_second = m40_llm::cuda::CudaContext::total_device_bytes();
     assert_eq!(
@@ -218,9 +216,10 @@ fn forward_one_token_with_layer_smoke() -> Result<()> {
 
     // Read back and assert finiteness
     let mut out_host = vec![0u8; d_model * 4];
+    lm.cuda.synchronize_stream(CudaStream::Decode)?;
     unsafe {
         lm.cuda
-            .memcpy_d2h(out_host.as_mut_ptr() as *mut c_void, d_x, d_model * 4)?;
+            .memcpy_d2h(out_host.as_mut_ptr() as *mut c_void, d_out, d_model * 4)?;
     }
     let out_vals: Vec<f32> = out_host
         .chunks_exact(4)
@@ -251,6 +250,7 @@ fn forward_one_token_with_layer_smoke() -> Result<()> {
 
 #[test]
 fn forward_batched_decode_uses_packed_attention() -> Result<()> {
+    let _dense = ScopedRuntimeConfig::new(KvCompressionConfig::dense_reference());
     let ctx = match cuda_env::ctx_m40_or_skip() {
         Some(ctx) => ctx,
         None => return Ok(()),
@@ -332,6 +332,7 @@ fn forward_batched_decode_uses_packed_attention() -> Result<()> {
 
 #[test]
 fn forward_batched_prefill_uses_varlen_attention() -> Result<()> {
+    let _dense = ScopedRuntimeConfig::new(KvCompressionConfig::dense_reference());
     let ctx = match cuda_env::ctx_m40_or_skip() {
         Some(ctx) => ctx,
         None => return Ok(()),
@@ -459,6 +460,7 @@ fn assert_close_logits(lhs: &[f32], rhs: &[f32], tol: f32) {
 }
 
 fn run_packed_prefill_logit_parity() -> Result<()> {
+    let _dense = ScopedRuntimeConfig::new(KvCompressionConfig::dense_reference());
     let ctx = match cuda_env::ctx_m40_or_skip() {
         Some(ctx) => ctx,
         None => return Ok(()),
@@ -520,6 +522,7 @@ fn packed_prefill_logits_match_sequential_dense() -> Result<()> {
 
 #[test]
 fn packed_prefill_logits_match_sequential_with_qkv_biases() -> Result<()> {
+    let _dense = ScopedRuntimeConfig::new(KvCompressionConfig::dense_reference());
     let ctx = match cuda_env::ctx_m40_or_skip() {
         Some(ctx) => ctx,
         None => return Ok(()),
@@ -588,13 +591,6 @@ fn run_compressed_chunked_prefill_logit_parity(mode: KvCompressMode) -> Result<(
         return Ok(());
     }
 
-    struct ConfigGuard;
-    impl Drop for ConfigGuard {
-        fn drop(&mut self) {
-            set_runtime_config(KvCompressionConfig::dense_reference());
-        }
-    }
-
     let config = KvCompressionConfig {
         mode,
         recent_window: 4,
@@ -604,8 +600,7 @@ fn run_compressed_chunked_prefill_logit_parity(mode: KvCompressMode) -> Result<(
         representative_policy: Default::default(),
         ..KvCompressionConfig::for_mode(mode)
     };
-    set_runtime_config(config.clone());
-    let _guard = ConfigGuard;
+    let _guard = ScopedRuntimeConfig::new(config.clone());
 
     let cfg = tiny_gguf::TinyGgufConfig {
         vocab: 256,
@@ -687,13 +682,6 @@ fn run_packed_then_compress_prefill_logit_parity(
         return Ok(());
     }
 
-    struct ConfigGuard;
-    impl Drop for ConfigGuard {
-        fn drop(&mut self) {
-            set_runtime_config(KvCompressionConfig::dense_reference());
-        }
-    }
-
     let config = KvCompressionConfig {
         mode,
         recent_window: 4,
@@ -703,8 +691,7 @@ fn run_packed_then_compress_prefill_logit_parity(
         representative_policy,
         ..KvCompressionConfig::for_mode(mode)
     };
-    set_runtime_config(config.clone());
-    let _guard = ConfigGuard;
+    let _guard = ScopedRuntimeConfig::new(config.clone());
 
     let cfg = tiny_gguf::TinyGgufConfig {
         vocab: 256,

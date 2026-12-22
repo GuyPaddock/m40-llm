@@ -3,9 +3,7 @@ use anyhow::{Context, Result};
 #[cfg(feature = "cuda")]
 use crate::cuda::{CudaContext, CudaStream};
 use crate::decode::StoppingCriteria;
-#[cfg(not(feature = "cuda"))]
-use crate::gguf::GgmlDType;
-use crate::infer::LoadedModel;
+use crate::infer::{LoadedModel, Prediction};
 #[cfg(feature = "cuda")]
 use crate::kv_compression::KvCompressMode;
 use crate::kv_compression::{
@@ -504,6 +502,24 @@ pub fn generate_text(model: &LoadedModel, options: GenerateOptions) -> Result<Ge
     let mut logits_call_count = 0usize;
     let capture_logits = kv_logit_compare_enabled();
     let capture_logit_trace = kv_logit_trace_enabled();
+    #[cfg(feature = "cuda")]
+    let token_slot = if options.top_k == Some(1)
+        && options.temperature.is_none()
+        && options.top_p.is_none()
+        && !capture_logits
+        && !capture_logit_trace
+        && std::env::var("M40LLM_CUDA_GREEDY_ARGMAX").as_deref() == Ok("1")
+        && std::env::var("M40LLM_LOGITS_LOG").as_deref() != Ok("1")
+        && model.map_lm_head()?.1.dtype == crate::gguf::GgmlDType::Q8_0
+    {
+        Some(crate::cuda::DeviceBuffer::new_tagged(
+            &model.cuda,
+            4,
+            "generate:q8_token",
+        )?)
+    } else {
+        None
+    };
     let mut prompt_logits_snapshot = None;
     let mut first_decode_logits_snapshot = None;
     let mut generated_logit_trace = Vec::new();
@@ -513,8 +529,15 @@ pub fn generate_text(model: &LoadedModel, options: GenerateOptions) -> Result<Ge
     #[cfg(feature = "cuda")]
     let mut prompt_forward_sync_diag = None;
     let mut logits_fn = {
-        |ids: &[u32]| -> anyhow::Result<Vec<f32>> {
+        |ids: &[u32]| -> anyhow::Result<Prediction> {
             let timed_logits_fn_start = std::time::Instant::now();
+            #[cfg(feature = "cuda")]
+            if let Some(slot) = token_slot.as_ref().filter(|_| logits_call_count > 0) {
+                let prediction = decode_session.predict_next(ids, slot);
+                generated_decode_elapsed += timed_logits_fn_start.elapsed();
+                logits_call_count += 1;
+                return prediction;
+            }
             let result = {
                 let logits_fn_start = std::time::Instant::now();
 
@@ -759,59 +782,11 @@ pub fn generate_text(model: &LoadedModel, options: GenerateOptions) -> Result<Ge
 
                 #[cfg(not(feature = "cuda"))]
                 {
-                    use half::f16;
                     use std::ffi::c_void;
 
                     let tok_id = *ids.last().ok_or_else(|| anyhow::anyhow!("empty ids"))? as usize;
-                    let tok = embed_names
-                        .iter()
-                        .find_map(|name| model.device_tensors.get(*name))
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("missing embeddings tensor (tried common names)")
-                        })?;
-                    if tok.shape.len() != 2 {
-                        return Err(anyhow::anyhow!("embeddings must be [vocab, d_model]"));
-                    }
-                    let vocab = tok.shape[0] as usize;
-                    if tok_id >= vocab {
-                        return Err(anyhow::anyhow!(
-                            "token id {} out of range (vocab={})",
-                            tok_id,
-                            vocab
-                        ));
-                    }
-                    let d_model = tok.shape[1] as usize;
-                    let mut hidden = vec![0f32; d_model];
-                    match tok.dtype {
-                        GgmlDType::F16 => {
-                            let row_bytes = d_model * 2;
-                            let off = tok.byte_offset as usize + tok_id * row_bytes;
-                            let row = &model.host_weights[off..off + row_bytes];
-                            for i in 0..d_model {
-                                let lo = row[2 * i] as u16;
-                                let hi = row[2 * i + 1] as u16;
-                                hidden[i] = f16::from_bits(lo | (hi << 8)).to_f32();
-                            }
-                        }
-                        GgmlDType::Q8_0 => {
-                            const Q8_0_BLOCK: usize = 32;
-                            const Q8_0_BLOCK_BYTES: usize = 34;
-                            let blocks = d_model.div_ceil(Q8_0_BLOCK);
-                            let row_bytes = blocks * Q8_0_BLOCK_BYTES;
-                            let off = tok.byte_offset as usize + tok_id * row_bytes;
-                            let row = &model.host_weights[off..off + row_bytes];
-                            for i in 0..d_model {
-                                let block = i / Q8_0_BLOCK;
-                                let idx = i % Q8_0_BLOCK;
-                                let base = block * Q8_0_BLOCK_BYTES;
-                                let d_bits = u16::from_le_bytes([row[base], row[base + 1]]);
-                                let d = f16::from_bits(d_bits).to_f32();
-                                let q = row[base + 2 + idx] as i8 as f32;
-                                hidden[i] = d * q;
-                            }
-                        }
-                        _ => anyhow::bail!("unsupported embeddings dtype for host path"),
-                    }
+                    let tok = tok_opt.context("missing token embeddings")?;
+                    let hidden = model.host_embedding(tok, tok_id)?;
                     let result =
                         unsafe { model.logits_from_hidden(hidden.as_ptr() as *const c_void) };
                     timing::timing_log!(
@@ -849,7 +824,7 @@ pub fn generate_text(model: &LoadedModel, options: GenerateOptions) -> Result<Ge
                 }
             }
             logits_call_count += 1;
-            result
+            result.map(Prediction::Logits)
         }
     };
 
@@ -862,7 +837,7 @@ pub fn generate_text(model: &LoadedModel, options: GenerateOptions) -> Result<Ge
         if stopping.should_stop(&generated) {
             break;
         }
-        let logits = logits_fn(&ids).with_context(|| {
+        let prediction = logits_fn(&ids).with_context(|| {
             format!(
                 concat!(
                     "generation failed after {} generated tokens ",
@@ -885,17 +860,22 @@ pub fn generate_text(model: &LoadedModel, options: GenerateOptions) -> Result<Ge
                     .as_str()
             )
         })?;
-        if logits.is_empty() {
-            anyhow::bail!("logits_fn returned empty logits");
-        }
-        let next = sampler.sample(&logits)? as u32;
-        if capture_logit_trace {
-            generated_logit_trace.push(GeneratedLogitTraceStep {
-                step: generated.len(),
-                sampled_token_id: next,
-                logits: logits.clone(),
-            });
-        }
+        let next = match prediction {
+            #[cfg(feature = "cuda")]
+            Prediction::Greedy(id) => id,
+            Prediction::Logits(logits) => {
+                anyhow::ensure!(!logits.is_empty(), "logits_fn returned empty logits");
+                let next = sampler.sample(&logits)? as u32;
+                if capture_logit_trace {
+                    generated_logit_trace.push(GeneratedLogitTraceStep {
+                        step: generated.len(),
+                        sampled_token_id: next,
+                        logits,
+                    });
+                }
+                next
+            }
+        };
         ids.push(next);
         generated.push(next);
         if std::env::var("M40LLM_DECODE_LOG").ok().as_deref() == Some("1") {

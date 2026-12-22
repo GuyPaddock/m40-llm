@@ -1,15 +1,15 @@
 # m40-llm
 
-Tesla M40-optimized Rust + CUDA LLM runtime/server. The project targets
-Maxwell `sm_52` directly: GGUF models, FP16 storage, FP32 compute, CUDA/cuBLAS
-hot paths, and an optional HTTP `/generate` server.
+M40-LLM is a Rust and CUDA inference engine for the Tesla M40
+(Maxwell `sm_52`). It runs GGUF models with FP16 and Q8_0 weights,
+FP32 computation, optional cuBLAS and an optional HTTP `/generate` server.
 
 ## What It Is
 
 - Single-GPU runtime focused on NVIDIA Tesla M40.
 - GGUF model loading with CUDA forward/decode paths.
 - C FFI symbols under the `m40llm_*` prefix.
-- FP16 weights/KV storage with FP32 compute on Maxwell.
+- Native F16 and Q8_0 projections with FP32 accumulation on Maxwell.
 - CLI generation and optional HTTP server.
 - Experimental long-context KV compression and batching work. The current
   preferred experimental KV path is direct FP16-K/q4-V exact-old retrieval with
@@ -143,6 +143,44 @@ Host sampling supports greedy, top-k, top-p, temperature, and deterministic RNG
 paths. The normal CUDA path keeps full-layer decode on device and copies logits
 back for host sampling.
 
+### Qwen2.5-3B Q8_0
+
+The standard CUDA path reads Q8_0 projection weights directly from their
+GGUF blocks. Tensor metadata selects this path automatically. It works
+with cuBLAS enabled or disabled and needs no prepared copy of the weights.
+The KV format is a separate choice. Use `--kv-compress-mode off` for dense
+FP16 KV. The default for this model remains block selection.
+
+The [native Q8 protocol](docs/experiments/2026-12-11-maxwell-integration/native/README.md)
+identifies the exact checkpoint and generation settings. The
+[M40 canary](tests/q8_generation_canary.rs) checks all 36 layers, the
+tied vocabulary projection and repeatable greedy output in both cache
+modes. Its short arithmetic prompt cannot establish long-context answer
+quality or serving throughput.
+
+Two [optional Q8 settings](docs/minimal_forward.md#optional-q8-execution)
+can be used independently. With `--top-k 1` and no explicit temperature
+or top-p, set `M40LLM_CUDA_GREEDY_ARGMAX=1` for guarded token readback.
+Set `M40LLM_Q8_EXECUTION_WEIGHTS=split` and
+`M40LLM_Q8_EXECUTION_FAMILIES=down` to prepare down projections.
+Allow an extra 823 MiB of GPU memory and about ten seconds of startup
+on the [tested checkpoint and host](docs/experiments/2026-12-11-maxwell-integration/prepared-q8/results.md).
+Both options default to off.
+
+To use the [joint FFN](docs/experiments/2026-12-11-maxwell-integration/compound-q8/results.md)
+with prepared down, also set `M40LLM_Q8_FFN_KERNEL=joint-shared-scales-128`
+and allow a total preparation budget of at least 2,468 MiB. In the
+single-request M40 comparison with guarded readback, throughput rose
+from 9.15 to 11.31 tokens/s and sampled peak GPU memory rose from
+4,933 to 6,580 MiB. Omit the kernel setting for the original behavior.
+
+For dense FP16 KV, `M40LLM_LONG_CONTEXT_ATTENTION=1` opts into an
+exact head128 kernel from 8,193 through 8,448 positions. The flag
+defaults to off. It does not change the cache format, context limit
+or earlier prefill work. Use it with `--kv-compress-mode off`.
+See the [dispatch limits](docs/minimal_forward.md#dense-head128-attention)
+and [M40 evidence](https://github.com/GuyPaddock/m40-llm/blob/ea2713f3a9f1850a5a5755c9d294707604d937c8/docs/experiments/2026-12-11-maxwell-integration/long-context/results.md).
+
 ### Gemma 4 12B text generation
 
 Gemma 4 12B text GGUFs in Q8_0 and UD-Q8_K_XL use the single-sequence CUDA
@@ -212,6 +250,32 @@ Compressed KV-cache experiments are inspired by:
 
 The implementation does not attempt to reproduce either work exactly; both are
 used as design inspiration for M40-specific experiments.
+
+### Maxwell integration
+
+- **Dense prefill fairness.** Agrawal et al. describe chunked prefill in
+  Sarathi-Serve. Enriqxxx's proposal to cap prefill while clients are decoding
+  inspired M40-LLM's opt-in dense buffered scheduler.
+  [Sarathi-Serve (OSDI 2024)](https://www.usenix.org/conference/osdi24/presentation/agrawal),
+  [llama.cpp #30992](https://github.com/ggml-org/llama.cpp/pull/30992).
+- **Joint Q8_0 FFN.** Shazeer defines SwiGLU. Anujj's fused gate/up and GLU
+  work for dense and MoE matmuls in llama.cpp was an engineering precedent
+  for studying fusion in M40-LLM's single-row path.
+  [GLU Variants Improve Transformer (2020)](https://arxiv.org/abs/2002.05202v1),
+  [llama.cpp #29948](https://github.com/ggml-org/llama.cpp/pull/29948),
+  [llama.cpp #31188](https://github.com/ggml-org/llama.cpp/pull/31188).
+- **Dense long-context attention.** Ainslie et al. describe the grouped-query
+  attention architecture used by the opt-in head128 path.
+  [GQA (EMNLP 2023)](https://aclanthology.org/2023.emnlp-main.298/).
+- **Native Q8_0 loading.** The GGUF specification defines the file layout.
+  The ggml block definition specifies the Q8_0 weight representation.
+  [GGUF specification](https://github.com/ggml-org/ggml/blob/cd6d2b75f5d3e4b2f3fe8e8fbc6c8b84ac80e74a/docs/gguf.md),
+  [ggml Q8_0 block definition](https://github.com/ggml-org/llama.cpp/blob/775593b4b5dd531f7c80b028a4197d08a851a9a7/ggml/src/ggml-common.h).
+- **CUDA Graph parity.** A proposal by theIvanR for legacy cuBLAS and graph
+  compatibility prompted testing on older GPUs. The parity repair came from
+  M40-LLM's own graph dispatch study.
+  [llama.cpp #30727](https://github.com/ggml-org/llama.cpp/pull/30727),
+  [M40-LLM graph qualification](docs/experiments/2026-12-11-maxwell-integration/foundation/results.md#graph-arithmetic).
 
 ## Contributing
 

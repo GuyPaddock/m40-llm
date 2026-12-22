@@ -5,7 +5,7 @@ use crate::cuda::{
     CudaContext, CudaEvent, CudaGraphExec, CudaStream, DeviceBuffer, ExactBlockStagingWorkspace,
 };
 #[cfg(feature = "cuda")]
-use crate::infer::LoadedModel;
+use crate::infer::{LoadedModel, Prediction};
 #[cfg(feature = "cuda")]
 use crate::timing;
 #[cfg(feature = "cuda")]
@@ -219,6 +219,7 @@ impl DecodeSession {
                 };
                 (Some(d_logits), d_norm_hidden)
             }
+            Err(error) if model.dedicated_lm_head().is_some() => return Err(error),
             Err(_) => (None, None),
         };
         let graph_params = if can_forward && decode_graph_enabled() {
@@ -679,7 +680,10 @@ impl DecodeSession {
                 eprintln!("[{}] token id {}", self.log_prefix, tok_id);
             }
 
-            let token_logits = unsafe { self.logits_for_token(tok_id, token_idx, start)? };
+            let token_logits = unsafe {
+                self.predict_token(tok_id, token_idx, start, None)?
+                    .into_logits()?
+            };
             on_token_logits(&token_logits);
             timing::timing_log!(
                 token_start.elapsed(),
@@ -702,12 +706,27 @@ impl DecodeSession {
         result
     }
 
-    unsafe fn logits_for_token(
+    /// Only decode the one pending token. Prompt batching and requests for
+    /// logit callbacks retain their existing processing and readback paths.
+    pub(crate) fn predict_next(&mut self, ids: &[u32], token: &DeviceBuffer) -> Result<Prediction> {
+        let i = self.processed_len;
+        anyhow::ensure!(
+            self.can_forward && i < ids.len() && i + 1 == ids.len(),
+            "expected one pending decode token"
+        );
+        self.step += 1;
+        let prediction = unsafe { self.predict_token(ids[i] as u64, i, i, Some(token))? };
+        self.processed_len = ids.len();
+        Ok(prediction)
+    }
+
+    unsafe fn predict_token(
         &mut self,
         tok_id: u64,
         token_idx: usize,
         start: usize,
-    ) -> Result<Vec<f32>> {
+        token: Option<&DeviceBuffer>,
+    ) -> Result<Prediction> {
         let embed_start = std::time::Instant::now();
         (*self.model).load_token_embedding_to_f32(tok_id, self.d_x.as_mut_ptr())?;
         timing::timing_log!(
@@ -760,12 +779,15 @@ impl DecodeSession {
                 self.last_forward_sync_diag = Some(sync_diag.finish(&self.model().cuda)?);
             }
             let logits = match self.d_logits.as_ref() {
-                Some(d_logits) => (*self.model).logits_from_hidden_into(
+                Some(d_logits) => (*self.model).predict_from_hidden_into(
                     d_out as *const _,
                     d_logits.as_mut_ptr(),
                     self.d_norm_hidden.as_ref().map(DeviceBuffer::as_mut_ptr),
+                    token,
                 ),
-                None => (*self.model).logits_from_hidden(d_out as *const _),
+                None => (*self.model)
+                    .logits_from_hidden(d_out as *const _)
+                    .map(Prediction::Logits),
             };
             timing::timing_log!(
                 logits_start.elapsed(),
@@ -788,7 +810,7 @@ impl DecodeSession {
                 "{}.token.{token_idx}.logits",
                 self.log_prefix
             );
-            logits
+            logits.map(Prediction::Logits)
         }
     }
 
@@ -1006,3 +1028,6 @@ fn decode_graph_diag_max_ms() -> Option<f32> {
         .and_then(|value| value.parse::<f32>().ok())
         .filter(|value| *value > 0.0)
 }
+
+#[cfg(all(test, feature = "cuda", nvcc))]
+mod main_graph_tests;

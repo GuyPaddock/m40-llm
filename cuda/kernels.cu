@@ -328,6 +328,11 @@ extern "C" {
         if (ensure_device(ctx) != 0) return -3;
         cudaError_t err = cudaMemcpy(dst_device, src_host, bytes, cudaMemcpyHostToDevice);
         if (err != cudaSuccess) return -2;
+        // Pageable H2D can return after staging but before DMA completion.
+        // Both consumer streams are nonblocking, so default-stream ordering
+        // alone is insufficient. This API promises a device-ready upload.
+        err = cudaStreamSynchronize(nullptr);
+        if (err != cudaSuccess) return -4;
         return 0;
     }
 
@@ -1394,7 +1399,12 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
         uint32_t seq_id,
         const float* __restrict__ Q,
         uint32_t seq_len,
-        float* __restrict__ Out) {
+        float* __restrict__ Out,
+        const uint32_t* __restrict__ seq_len_dev,
+        uint32_t minimum_seq_len) {
+        if (seq_len_dev) seq_len = *seq_len_dev;
+        if (seq_len < minimum_seq_len || seq_len > max_seq_len) return;
+
         const uint32_t qh_idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (qh_idx >= q_heads) return;
 
@@ -1445,69 +1455,77 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
         }
     }
 
-    __global__ void attention_last_token_gqa_seq_len_dev_kernel(
-        const __half* __restrict__ K,
-        const __half* __restrict__ V,
-        uint32_t max_seq_len,
-        uint32_t q_heads,
-        uint32_t kv_heads,
-        uint32_t head_dim,
-        uint32_t seq_id,
-        const float* __restrict__ Q,
-        const uint32_t* __restrict__ seq_len_dev,
-        float* __restrict__ Out) {
-        if (!seq_len_dev) return;
-        const uint32_t seq_len = *seq_len_dev;
-        if (seq_len == 0 || seq_len > max_seq_len) return;
 
-        const uint32_t qh_idx = blockIdx.x * blockDim.x + threadIdx.x;
-        if (qh_idx >= q_heads) return;
+    static constexpr uint32_t long_head128_limit = 8448u;
 
-        const uint32_t group = q_heads / kv_heads;
-        const uint32_t kvh_idx = qh_idx / group;
-        const size_t elems_per_token = (size_t)kv_heads * (size_t)head_dim;
+    static __host__ __device__ constexpr bool use_long_head128_length(
+        uint32_t length, uint32_t capacity) {
+        return length > 8192u && length <= long_head128_limit && length <= capacity;
+    }
+
+    // Replay tests alone cannot detect two kernels writing identical bits.
+    static_assert(!use_long_head128_length(8192, 8449) &&
+                   use_long_head128_length(8193, 8193) &&
+                  !use_long_head128_length(8194, 8193) &&
+                   use_long_head128_length(8448, 8449) &&
+                  !use_long_head128_length(8449, 8449), "long attention range");
+
+    // One block per query head. Parallelize independent dots, keeping the
+    // scalar fallback's dimension order and both position sums intact.
+    __global__ void attention_last_token_gqa_long_head128_kernel(
+        const __half* __restrict__ K, const __half* __restrict__ V,
+        uint32_t max_seq_len, uint32_t q_heads, uint32_t kv_heads,
+        uint32_t head_dim, uint32_t seq_id, const float* __restrict__ Q,
+        uint32_t seq_len, float* __restrict__ Out,
+        const uint32_t* __restrict__ seq_len_dev) {
+        if (seq_len_dev) seq_len = *seq_len_dev;
+        if (!use_long_head128_length(seq_len, max_seq_len)) return;
+
+        __shared__ float scores[long_head128_limit];
+        __shared__ float maximum;
+        __shared__ float denominator;
+        const uint32_t head = blockIdx.x;
+        const uint32_t lane = threadIdx.x;
+        const uint32_t kv_head = head / (q_heads / kv_heads);
+        const size_t stride = (size_t)kv_heads * head_dim;
+        const size_t base = (size_t)seq_id * max_seq_len * stride + (size_t)kv_head * head_dim;
+        const float* q = Q + (size_t)head * head_dim;
         const float inv_sqrt = 1.0f / sqrtf((float)head_dim);
-        const float* qh = Q + (size_t)qh_idx * (size_t)head_dim;
-
-        float max_score = -1e30f;
-        for (uint32_t t = 0; t < seq_len; ++t) {
-            const size_t base = ((size_t)seq_id * (size_t)max_seq_len + (size_t)t) * elems_per_token
-                               + (size_t)kvh_idx * (size_t)head_dim;
+        for (uint32_t t = lane; t < seq_len; t += blockDim.x) {
+            const __half* k = K + base + t * stride;
             float dot = 0.0f;
             for (uint32_t d = 0; d < head_dim; ++d) {
-                dot += qh[d] * __half2float(K[base + d]);
+                dot += q[d] * __half2float(k[d]);
             }
-            const float score = dot * inv_sqrt;
-            if (score > max_score) max_score = score;
+            // Store unscaled dots to allow the same scale/subtract FMA.
+            scores[t] = dot;
         }
-
-        float denom = 0.0f;
-        for (uint32_t t = 0; t < seq_len; ++t) {
-            const size_t base = ((size_t)seq_id * (size_t)max_seq_len + (size_t)t) * elems_per_token
-                               + (size_t)kvh_idx * (size_t)head_dim;
-            float dot = 0.0f;
-            for (uint32_t d = 0; d < head_dim; ++d) {
-                dot += qh[d] * __half2float(K[base + d]);
-            }
-            denom += expf(dot * inv_sqrt - max_score);
-        }
-        denom = denom > 0.f ? denom : 1.f;
-
-        float* out_h = Out + (size_t)qh_idx * (size_t)head_dim;
-        for (uint32_t d = 0; d < head_dim; ++d) {
-            float acc = 0.0f;
+        __syncthreads();
+        if (lane == 0) {
+            float best = -1e30f;
             for (uint32_t t = 0; t < seq_len; ++t) {
-                const size_t base = ((size_t)seq_id * (size_t)max_seq_len + (size_t)t) * elems_per_token
-                                   + (size_t)kvh_idx * (size_t)head_dim;
-                float dot = 0.0f;
-                for (uint32_t dd = 0; dd < head_dim; ++dd) {
-                    dot += qh[dd] * __half2float(K[base + dd]);
-                }
-                const float p = expf(dot * inv_sqrt - max_score) / denom;
-                acc += p * __half2float(V[base + d]);
+                const float score = scores[t] * inv_sqrt;
+                if (score > best) best = score;
             }
-            out_h[d] = acc;
+            maximum = best;
         }
+        __syncthreads();
+        for (uint32_t t = lane; t < seq_len; t += blockDim.x) {
+            scores[t] = expf(scores[t] * inv_sqrt - maximum);
+        }
+        __syncthreads();
+        if (lane == 0) {
+            float sum = 0.0f;
+            for (uint32_t t = 0; t < seq_len; ++t) sum += scores[t];
+            denominator = sum > 0.0f ? sum : 1.0f;
+        }
+        __syncthreads();
+        float acc = 0.0f;
+        for (uint32_t t = 0; t < seq_len; ++t) {
+            const float p = scores[t] / denominator;
+            acc += p * __half2float(V[base + t * stride + lane]);
+        }
+        Out[(size_t)head * head_dim + lane] = acc;
     }
 
     __global__ void attention_last_token_gqa_head64_kernel(
@@ -1519,7 +1537,11 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
         uint32_t seq_id,
         const float* __restrict__ Q,
         uint32_t seq_len,
-        float* __restrict__ Out) {
+        float* __restrict__ Out,
+        const uint32_t* __restrict__ seq_len_dev) {
+        if (seq_len_dev) seq_len = *seq_len_dev;
+        if (seq_len == 0 || seq_len > max_seq_len || seq_len > 8192u) return;
+
         extern __shared__ float shmem[];
         float* scores = shmem;
         float* reduce = scores + seq_len;
@@ -1601,7 +1623,11 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
         uint32_t seq_id,
         const float* __restrict__ Q,
         uint32_t seq_len,
-        float* __restrict__ Out) {
+        float* __restrict__ Out,
+        const uint32_t* __restrict__ seq_len_dev) {
+        if (seq_len_dev) seq_len = *seq_len_dev;
+        if (seq_len == 0 || seq_len > max_seq_len || seq_len > 8192u) return;
+
         extern __shared__ float shmem[];
         float* scores = shmem;
         float* reduce = scores + seq_len;
@@ -2163,6 +2189,8 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
             __syncthreads();
         }
         const float max_k = reduce[0];
+        // Every warp must read K's maximum before warp zero reuses reduce[0].
+        __syncthreads();
         reduce[tid] = local_max_v;
         __syncthreads();
         for (uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
@@ -2224,6 +2252,8 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
             __syncthreads();
         }
         const float max_k = reduce[0];
+        // Every warp must read K's maximum before warp zero reuses reduce[0].
+        __syncthreads();
         reduce[tid] = local_max_v;
         __syncthreads();
         for (uint32_t stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
@@ -3610,7 +3640,11 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
         uint32_t seq_id,
         const float* __restrict__ Q,
         uint32_t seq_len,
-        float* __restrict__ Out) {
+        float* __restrict__ Out,
+        const uint32_t* __restrict__ seq_len_dev) {
+        if (seq_len_dev) seq_len = *seq_len_dev;
+        if (seq_len == 0 || seq_len > max_seq_len || seq_len > 8192u) return;
+
         extern __shared__ float shmem[];
         float* scores = shmem;
         float* reduce = scores + seq_len;
@@ -3828,6 +3862,9 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
         __syncthreads();
         const float max_score = reduce[0];
 
+        // All warps must read the maximum before the denominator reuses reduce.
+        __syncthreads();
+
         float denom_part = 0.0f;
         for (uint32_t t = tid; t <= causal_end; t += blockDim.x) {
             denom_part += expf(scores[t] - max_score);
@@ -3896,14 +3933,15 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
         return 0;
     }
 
-    int m40llm_attention_last_token_f32_gqa_async(
+    static int launch_gqa_attention(
         M40llmCudaContext* ctx,
         const M40llmKVCache* kv,
         uint32_t seq_id,
         const void* q_dev_f32,
         uint32_t q_heads,
         uint32_t seq_len,
-        void* out_dev_f32) {
+        void* out_dev_f32,
+        const uint32_t* seq_len_dev) {
         if (!ctx || !kv || !q_dev_f32 || !out_dev_f32) return -1;
         if (seq_id >= kv->max_batch_size) return -2;
         if (seq_len == 0 || seq_len > kv->max_seq_len) return -3;
@@ -3911,6 +3949,11 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
 
         const bool use_head64 = kv->head_dim == 64 && seq_len <= 8192;
         const bool use_head128 = kv->head_dim == 128 && seq_len <= 8192;
+        const bool long_range = kv->head_dim == 128 && !kv->compressed &&
+            (seq_len_dev ? kv->max_seq_len > 8192u :
+             use_long_head128_length(seq_len, kv->max_seq_len));
+        const char* policy = long_range ? getenv("M40LLM_LONG_CONTEXT_ATTENTION") : nullptr;
+        const bool extended = policy && strcmp(policy, "1") == 0;
         if (use_head64 || use_head128) {
             const char* cache_experiment = getenv("M40LLM_CACHE_EXPERIMENT");
             const bool use_ldg_kv = cache_experiment && strcmp(cache_experiment, "ldg_kv") == 0;
@@ -3930,7 +3973,7 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
                     reinterpret_cast<const __half*>(kv->d_v),
                     kv->max_seq_len, q_heads, kv->num_heads, seq_id,
                     reinterpret_cast<const float*>(q_dev_f32), seq_len,
-                    reinterpret_cast<float*>(out_dev_f32)
+                    reinterpret_cast<float*>(out_dev_f32), seq_len_dev
                 );
             } else if (use_head64) {
                 if (!logged_head64 && log_env && strcmp(log_env, "1") == 0) {
@@ -3942,7 +3985,7 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
                     reinterpret_cast<const __half*>(kv->d_v),
                     kv->max_seq_len, q_heads, kv->num_heads, seq_id,
                     reinterpret_cast<const float*>(q_dev_f32), seq_len,
-                    reinterpret_cast<float*>(out_dev_f32)
+                    reinterpret_cast<float*>(out_dev_f32), seq_len_dev
                 );
             } else {
                 static int logged_head128 = 0;
@@ -3955,10 +3998,23 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
                     reinterpret_cast<const __half*>(kv->d_v),
                     kv->max_seq_len, q_heads, kv->num_heads, seq_id,
                     reinterpret_cast<const float*>(q_dev_f32), seq_len,
-                    reinterpret_cast<float*>(out_dev_f32)
+                    reinterpret_cast<float*>(out_dev_f32), seq_len_dev
                 );
             }
-        } else {
+            if (cudaGetLastError() != cudaSuccess) return -4;
+        }
+        // Graphs capture each reachable range once. Only the node whose
+        // guard accepts the live device length writes the output.
+        if (extended) {
+            attention_last_token_gqa_long_head128_kernel<<<q_heads, 128, 0, ctx->decode_stream>>>(
+                kv->d_k, kv->d_v, kv->max_seq_len, q_heads, kv->num_heads,
+                kv->head_dim, seq_id, static_cast<const float*>(q_dev_f32),
+                seq_len, static_cast<float*>(out_dev_f32), seq_len_dev);
+            if (cudaGetLastError() != cudaSuccess) return -4;
+        }
+        const uint32_t scalar_min = extended ? long_head128_limit + 1u :
+            (use_head64 || use_head128 ? 8193u : 1u);
+        if ((seq_len_dev ? kv->max_seq_len : seq_len) >= scalar_min) {
             static int logged_fallback = 0;
             const char* log_env = getenv("M40LLM_ATTN_LOG");
             if (!logged_fallback && log_env && strcmp(log_env, "1") == 0) {
@@ -3972,38 +4028,33 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
                 reinterpret_cast<const __half*>(kv->d_v),
                 kv->max_seq_len, q_heads, kv->num_heads, kv->head_dim, seq_id,
                 reinterpret_cast<const float*>(q_dev_f32), seq_len,
-                reinterpret_cast<float*>(out_dev_f32)
+                reinterpret_cast<float*>(out_dev_f32), seq_len_dev, scalar_min
             );
+            if (cudaGetLastError() != cudaSuccess) return -4;
         }
-        cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess) return -4;
         return 0;
     }
 
+    int m40llm_attention_last_token_f32_gqa_async(
+        M40llmCudaContext* ctx, const M40llmKVCache* kv, uint32_t seq_id,
+        const void* q_dev_f32, uint32_t q_heads, uint32_t seq_len,
+        void* out_dev_f32) {
+        return launch_gqa_attention(ctx, kv, seq_id, q_dev_f32, q_heads,
+                                    seq_len, out_dev_f32, nullptr);
+    }
+
     int m40llm_attention_last_token_f32_gqa_seq_len_dev_async(
-        M40llmCudaContext* ctx,
-        const M40llmKVCache* kv,
-        uint32_t seq_id,
-        const void* q_dev_f32,
-        uint32_t q_heads,
-        const uint32_t* seq_len_dev,
+        M40llmCudaContext* ctx, const M40llmKVCache* kv, uint32_t seq_id,
+        const void* q_dev_f32, uint32_t q_heads, const uint32_t* seq_len_dev,
         void* out_dev_f32) {
         if (!ctx || !kv || !q_dev_f32 || !seq_len_dev || !out_dev_f32) return -1;
         if (seq_id >= kv->max_batch_size) return -2;
         if (q_heads == 0 || kv->num_heads == 0 || q_heads % kv->num_heads != 0) return -3;
-
-        const int blocks = (int)q_heads;
-        const int threads = 1;
-        attention_last_token_gqa_seq_len_dev_kernel<<<blocks, threads, 0, ctx->decode_stream>>>(
-            reinterpret_cast<const __half*>(kv->d_k),
-            reinterpret_cast<const __half*>(kv->d_v),
-            kv->max_seq_len, q_heads, kv->num_heads, kv->head_dim, seq_id,
-            reinterpret_cast<const float*>(q_dev_f32), seq_len_dev,
-            reinterpret_cast<float*>(out_dev_f32)
-        );
-        cudaError_t err = cudaGetLastError();
-        if (err != cudaSuccess) return -4;
-        return 0;
+        // Resource allocation cannot depend on a host copy of the current
+        // length. The kernel reads the live value at every graph replay.
+        const uint32_t capacity = std::min(kv->max_seq_len, 8192u);
+        return launch_gqa_attention(ctx, kv, seq_id, q_dev_f32, q_heads,
+                                    capacity, out_dev_f32, seq_len_dev);
     }
 
     int m40llm_attention_last_token_f32_gqa_dense_recent_async(
@@ -5071,6 +5122,122 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
         C[row * N + col] = acc;
     }
 
+    __global__ void gemm_f32xq8_0_gguf_f32_blockloop_kernel(
+        const float* __restrict__ A,           // MxK row-major activations
+        const unsigned char* __restrict__ B,   // GGUF Q8_0 [K,N], K-fastest
+        float* __restrict__ C,                 // MxN row-major output
+        int M, int N, int K) {
+        int row = blockIdx.y * blockDim.y + threadIdx.y;
+        int col = blockIdx.x * blockDim.x + threadIdx.x;
+        if (row >= M || col >= N) return;
+        const int qk = 32;
+        const int block_bytes = 34;
+        const int blocks_per_col = 1 + (K - 1) / qk;
+        float acc = 0.0f;
+        for (int block_idx = 0; block_idx < blocks_per_col; ++block_idx) {
+            const int k_base = block_idx * qk;
+            const int valid = min(qk, K - k_base);
+            const size_t block_base =
+                (static_cast<size_t>(col) * blocks_per_col + block_idx) * block_bytes;
+            const __half scale_h = *reinterpret_cast<const __half*>(B + block_base);
+            const float scale = __half2float(scale_h);
+            #pragma unroll
+            for (int q_idx = 0; q_idx < qk; ++q_idx) {
+                if (q_idx < valid) {
+                    const int8_t q = *reinterpret_cast<const int8_t*>(B + block_base + 2 + q_idx);
+                    acc += A[static_cast<size_t>(row) * K + k_base + q_idx] * (static_cast<float>(q) * scale);
+                }
+            }
+        }
+        C[static_cast<size_t>(row) * N + col] = acc;
+    }
+
+    __global__ void gemm_f32xq8_0_gguf_f32_shared_activation_kernel(
+        const float* __restrict__ A,           // MxK row-major activations
+        const unsigned char* __restrict__ B,   // GGUF Q8_0 [K,N], K-fastest
+        float* __restrict__ C,                 // MxN row-major output
+        int M, int N, int K) {
+        const int tile_rows = 8;
+        const int tile_cols = 16;
+        const int qk = 32;
+        const int block_bytes = 34;
+        const int row = blockIdx.y * tile_rows + threadIdx.y;
+        const int col = blockIdx.x * tile_cols + threadIdx.x;
+        const int tid = threadIdx.y * tile_cols + threadIdx.x;
+        const int blocks_per_col = 1 + (K - 1) / qk;
+        __shared__ float a_tile[tile_rows][qk];
+        float acc = 0.0f;
+        for (int block_idx = 0; block_idx < blocks_per_col; ++block_idx) {
+            const int k_base = block_idx * qk;
+            for (int linear = tid; linear < tile_rows * qk; linear += tile_rows * tile_cols) {
+                const int local_row = linear / qk;
+                const int q_idx = linear - local_row * qk;
+                const int global_row = blockIdx.y * tile_rows + local_row;
+                const int k_idx = k_base + q_idx;
+                a_tile[local_row][q_idx] =
+                    (global_row < M && k_idx < K) ? A[static_cast<size_t>(global_row) * K + k_idx] : 0.0f;
+            }
+            __syncthreads();
+            if (row < M && col < N) {
+                const int valid = min(qk, K - k_base);
+                const size_t block_base =
+                    (static_cast<size_t>(col) * blocks_per_col + block_idx) * block_bytes;
+                const __half scale_h = *reinterpret_cast<const __half*>(B + block_base);
+                const float scale = __half2float(scale_h);
+                #pragma unroll
+                for (int q_idx = 0; q_idx < qk; ++q_idx) {
+                    if (q_idx < valid) {
+                        const int8_t q = *reinterpret_cast<const int8_t*>(B + block_base + 2 + q_idx);
+                        acc += a_tile[threadIdx.y][q_idx] * (static_cast<float>(q) * scale);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        if (row < M && col < N) {
+            C[static_cast<size_t>(row) * N + col] = acc;
+        }
+    }
+
+    __global__ void gemm_f32xq8_0_gguf_f32_decode_kernel(
+        const float* __restrict__ A,           // 1xK row-major activations
+        const unsigned char* __restrict__ B,   // GGUF Q8_0 [K,N], K-fastest
+        float* __restrict__ C,                 // 1xN row-major output
+        int N, int K) {
+        const int col = blockIdx.x;
+        const int tid = threadIdx.x;
+        if (col >= N) return;
+        const int qk = 32;
+        const int block_bytes = 34;
+        const int blocks_per_col = K / qk;
+        float acc = 0.0f;
+        for (int block_idx = tid; block_idx < blocks_per_col; block_idx += blockDim.x) {
+            const size_t block_base =
+                (static_cast<size_t>(col) * blocks_per_col + block_idx) * block_bytes;
+            const __half scale_h = *reinterpret_cast<const __half*>(B + block_base);
+            const float scale = __half2float(scale_h);
+            const int k_base = block_idx * qk;
+            #pragma unroll
+            for (int q_idx = 0; q_idx < qk; ++q_idx) {
+                const int8_t q = *reinterpret_cast<const int8_t*>(B + block_base + 2 + q_idx);
+                acc += A[k_base + q_idx] * (static_cast<float>(q) * scale);
+            }
+        }
+        extern __shared__ float q8_decode_reduce[];
+        q8_decode_reduce[tid] = acc;
+        __syncthreads();
+        for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                q8_decode_reduce[tid] += q8_decode_reduce[tid + stride];
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            C[col] = q8_decode_reduce[0];
+        }
+    }
+
+
     // Materialize GGUF [K,N] F16 weights into column-major [N,K] FP32.
     // This lets cublasSgemm compute row-major C=A*B via C_col=B^T*A^T.
     __global__ void materialize_gguf_f16_to_f32_colmajor_nt_kernel(
@@ -5217,6 +5384,55 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
             fprintf(stderr, "GGUF F16 GEMM synchronization failed: %s: %s\n", cudaGetErrorName(err), cudaGetErrorString(err));
             return -3;
         }
+        return 0;
+    }
+
+    int m40llm_gemm_f32xq8_0_gguf_f32_async(
+        M40llmCudaContext* ctx,
+        const void* d_A_f32,
+        const void* d_B_q8_0,
+        void* d_C_f32,
+        int M, int N, int K) {
+        if (!ctx || !d_A_f32 || !d_B_q8_0 || !d_C_f32) return -1;
+        if (reinterpret_cast<uintptr_t>(d_B_q8_0) % alignof(__half) ||
+            reinterpret_cast<uintptr_t>(d_A_f32) % alignof(float) ||
+            reinterpret_cast<uintptr_t>(d_C_f32) % alignof(float)) return -3;
+        if (M <= 0 || N <= 0 || K <= 0) return -4;
+        const float* A = reinterpret_cast<const float*>(d_A_f32);
+        const unsigned char* B = reinterpret_cast<const unsigned char*>(d_B_q8_0);
+        float* C = reinterpret_cast<float*>(d_C_f32);
+        if (M == 1 && K % 32 == 0) {
+            const int threads = K / 32 <= 128 ? 128 : 256;
+            gemm_f32xq8_0_gguf_f32_decode_kernel<<<
+                N, threads, threads * sizeof(float), ctx->prefill_stream>>>(A, B, C, N, K);
+        } else {
+            const bool shared = M >= 4 && K >= 64 && N >= 16;
+            const dim3 block(16, shared ? 8 : 16);
+            const dim3 grid(1 + (N - 1) / block.x, 1 + (M - 1) / block.y);
+            if (grid.y > 65535) return -4;
+            if (shared) {
+                gemm_f32xq8_0_gguf_f32_shared_activation_kernel<<<
+                    grid, block, 0, ctx->prefill_stream>>>(A, B, C, M, N, K);
+            } else {
+                gemm_f32xq8_0_gguf_f32_blockloop_kernel<<<
+                    grid, block, 0, ctx->prefill_stream>>>(A, B, C, M, N, K);
+            }
+        }
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return -2;
+        return 0;
+    }
+
+    int m40llm_gemm_f32xq8_0_gguf_f32(
+        M40llmCudaContext* ctx,
+        const void* d_A_f32,
+        const void* d_B_q8_0,
+        void* d_C_f32,
+        int M, int N, int K) {
+        int rc = m40llm_gemm_f32xq8_0_gguf_f32_async(ctx, d_A_f32, d_B_q8_0, d_C_f32, M, N, K);
+        if (rc != 0) return rc;
+        cudaError_t err = cudaStreamSynchronize(ctx->prefill_stream);
+        if (err != cudaSuccess) return -3;
         return 0;
     }
 
@@ -5372,10 +5588,6 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
         if (err != cudaSuccess) return false;
         err = cudaMalloc(&kv->d_q8_old_v_scale, vectors * sizeof(float));
         if (err != cudaSuccess) return false;
-        cudaMemset(kv->d_q8_old_k, 0, elems * sizeof(int8_t));
-        cudaMemset(kv->d_q8_old_v, 0, elems * sizeof(int8_t));
-        cudaMemset(kv->d_q8_old_k_scale, 0, vectors * sizeof(float));
-        cudaMemset(kv->d_q8_old_v_scale, 0, vectors * sizeof(float));
         kv->q8_old_backing = 1;
         return true;
     }
@@ -5388,7 +5600,6 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
             kv->head_dim);
         cudaError_t err = cudaMalloc(&kv->d_fp16_old_k, elems * sizeof(__half));
         if (err != cudaSuccess) return false;
-        cudaMemset(kv->d_fp16_old_k, 0, elems * sizeof(__half));
         kv->fp16_k_q4_v_old_backing = 1;
         return true;
     }
@@ -5404,10 +5615,47 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
         if (err != cudaSuccess) return false;
         err = cudaMalloc(&kv->d_q4_old_v_scale, vectors * sizeof(float));
         if (err != cudaSuccess) return false;
-        cudaMemset(kv->d_q4_old_v, 0, elems * sizeof(uint8_t));
-        cudaMemset(kv->d_q4_old_v_scale, 0, vectors * sizeof(float));
         kv->q4_old_v_backing = 1;
         return true;
+    }
+
+    // All optional buffers are initialized together, then published only after
+    // the default stream drains. Consumer streams are explicitly nonblocking.
+    static bool initialize_kv_device_storage(M40llmKVCache* kv) {
+        const size_t token = (size_t)kv->num_heads * kv->head_dim;
+        const size_t dense = (size_t)kv->max_batch_size * kv->max_seq_len * token;
+        const size_t vectors = (size_t)kv->max_batch_size * kv->max_seq_len * kv->num_heads;
+        const size_t recent = (size_t)kv->max_batch_size * kv->recent_window * token;
+        const size_t blocks = (size_t)kv->max_batch_size * kv->max_blocks;
+        const size_t summary = blocks * token;
+        const size_t reps = summary * kv->representatives;
+        struct Fill { void* pointer; size_t bytes; int value; };
+        const Fill fills[] = {
+            {kv->d_k, dense * sizeof(__half), 0},
+            {kv->d_v, dense * sizeof(__half), 0},
+            {kv->d_seq_map, (size_t)kv->max_batch_size * sizeof(uint32_t), 0},
+            {kv->d_recent_k, recent * sizeof(__half), 0},
+            {kv->d_recent_v, recent * sizeof(__half), 0},
+            {kv->d_summary_k_acc, summary * sizeof(float), 0},
+            {kv->d_summary_v_acc, summary * sizeof(float), 0},
+            {kv->d_summary_k, summary * sizeof(__half), 0},
+            {kv->d_summary_v, summary * sizeof(__half), 0},
+            {kv->d_block_counts, blocks * sizeof(uint32_t), 0},
+            {kv->d_rep_k, reps * sizeof(__half), 0},
+            {kv->d_rep_v, reps * sizeof(__half), 0},
+            {kv->d_rep_positions, blocks * kv->representatives * sizeof(uint32_t), 0xff},
+            {kv->d_q8_old_k, dense * sizeof(int8_t), 0},
+            {kv->d_q8_old_v, dense * sizeof(int8_t), 0},
+            {kv->d_q8_old_k_scale, vectors * sizeof(float), 0},
+            {kv->d_q8_old_v_scale, vectors * sizeof(float), 0},
+            {kv->d_fp16_old_k, dense * sizeof(__half), 0},
+            {kv->d_q4_old_v, dense / 2 * sizeof(uint8_t), 0},
+            {kv->d_q4_old_v_scale, vectors * sizeof(float), 0},
+        };
+        for (const Fill& fill : fills) {
+            if (fill.pointer && cudaMemset(fill.pointer, fill.value, fill.bytes) != cudaSuccess) return false;
+        }
+        return cudaStreamSynchronize(nullptr) == cudaSuccess;
     }
 
     M40llmKVCache* m40llm_kvcache_create(M40llmCudaContext* ctx,
@@ -5452,9 +5700,7 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
         if (err != cudaSuccess) { cudaFree(kv->d_k); delete kv; return nullptr; }
         err = cudaMalloc(&kv->d_seq_map, seq_map_size);
         if (err != cudaSuccess) { cudaFree(kv->d_k); cudaFree(kv->d_v); delete kv; return nullptr; }
-        cudaMemset(kv->d_k, 0, bytes);
-        cudaMemset(kv->d_v, 0, bytes);
-        cudaMemset(kv->d_seq_map, 0, seq_map_size);
+        if (!initialize_kv_device_storage(kv)) { m40llm_kvcache_destroy(kv); return nullptr; }
         return kv;
     }
 
@@ -5547,24 +5793,10 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
             if (err != cudaSuccess) { m40llm_kvcache_destroy(kv); return nullptr; }
             err = cudaMalloc(&kv->d_v, dense_bytes);
             if (err != cudaSuccess) { m40llm_kvcache_destroy(kv); return nullptr; }
-            cudaMemset(kv->d_k, 0, dense_bytes);
-            cudaMemset(kv->d_v, 0, dense_bytes);
         }
         err = cudaMalloc(&kv->d_seq_map, seq_map_size);
         if (err != cudaSuccess) { m40llm_kvcache_destroy(kv); return nullptr; }
-        cudaMemset(kv->d_recent_k, 0, recent_elems * sizeof(__half));
-        cudaMemset(kv->d_recent_v, 0, recent_elems * sizeof(__half));
-        cudaMemset(kv->d_summary_k_acc, 0, summary_elems * sizeof(float));
-        cudaMemset(kv->d_summary_v_acc, 0, summary_elems * sizeof(float));
-        cudaMemset(kv->d_summary_k, 0, summary_elems * sizeof(__half));
-        cudaMemset(kv->d_summary_v, 0, summary_elems * sizeof(__half));
-        cudaMemset(kv->d_block_counts, 0, block_count_size);
-        if (representatives > 0) {
-            cudaMemset(kv->d_rep_k, 0, rep_elems * sizeof(__half));
-            cudaMemset(kv->d_rep_v, 0, rep_elems * sizeof(__half));
-            cudaMemset(kv->d_rep_positions, 0xff, rep_position_size);
-        }
-        cudaMemset(kv->d_seq_map, 0, seq_map_size);
+        if (!initialize_kv_device_storage(kv)) { m40llm_kvcache_destroy(kv); return nullptr; }
         return kv;
     }
 
@@ -6381,6 +6613,17 @@ extern "C" int m40llm_rms_norm_f32_weighted_async(
         err = cudaStreamSynchronize(ctx->decode_stream);
         if (err != cudaSuccess) return -4;
         return 0;
+    }
+
+    int m40llm_kvcache_debug_read_length(M40llmCudaContext* ctx, M40llmKVCache* kv,
+                                       uint32_t seq_id, uint32_t* out_length) {
+        if (!ctx || !kv || !out_length) return -1;
+        if (seq_id >= kv->max_batch_size) return -2;
+        if (ensure_device(ctx) != 0) return -3;
+        if (cudaStreamSynchronize(ctx->decode_stream) != cudaSuccess) return -4;
+        if (cudaStreamSynchronize(ctx->prefill_stream) != cudaSuccess) return -5;
+        return cudaMemcpy(out_length, kv->d_seq_map + seq_id, sizeof(uint32_t),
+                          cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -6;
     }
 
     int m40llm_kvcache_debug_read_token(M40llmCudaContext* ctx,
@@ -8068,3 +8311,5 @@ extern "C" void m40llm_residual_add_f32(M40llmCudaContext* ctx, const float* a, 
 } // extern "C"
 
 #include "gemma4.cuh"
+#include "q8_execution.cuh"
+#include "q8_compound.cuh"

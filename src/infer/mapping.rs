@@ -132,6 +132,9 @@ impl LoadedModel {
             );
         };
         let vocab_dim = if rows_are_vocab { r0 } else { r1 };
+        if tok.dtype == GgmlDType::Q8_0 {
+            tok.validate_q8_matrix("token embeddings", d_model, vocab_dim)?;
+        }
         let v_meta = self.model_config.vocab_size as usize;
         if v_meta != vocab_dim {
             anyhow::bail!(
@@ -215,7 +218,7 @@ impl LoadedModel {
         let attn_norm = self.find_tensor_any_optional(&attn_norm_names);
         let ffn_norm = self.find_tensor_any_optional(&ffn_norm_names);
 
-        // DType checks: we support FP16 or Q5_1 weights for GEMM paths
+        // Reject invalid block layouts before any layer can enqueue a projection.
         for (name, t) in [
             ("wq", &wq),
             ("wk", &wk),
@@ -225,8 +228,17 @@ impl LoadedModel {
             ("w_up", &w_up),
             ("w_down", &w_down),
         ] {
-            if t.dtype != GgmlDType::F16 && t.dtype != GgmlDType::Q5_1 {
-                anyhow::bail!("tensor {} expected F16 or Q5_1, got {:?}", name, t.dtype);
+            if t.shape.len() != 2 {
+                anyhow::bail!("{name} shape invalid: expected a matrix, got {:?}", t.shape);
+            }
+            match t.dtype {
+                GgmlDType::F16 | GgmlDType::Q5_1 => {}
+                GgmlDType::Q8_0 => t.validate_q8_matrix(
+                    name,
+                    usize::try_from(t.shape[0])?,
+                    usize::try_from(t.shape[1])?,
+                )?,
+                other => anyhow::bail!("tensor {name} expected F16, Q5_1 or Q8_0, got {other:?}"),
             }
         }
         // Shape checks (row-major): X [1 x d_model] · W[K=d_model x N] => out [1 x N]
@@ -294,15 +306,14 @@ impl LoadedModel {
                 );
             }
         }
-        let k_up = *w_up.shape.first().unwrap_or(&0) as usize;
-        let h_up = *w_up.shape.get(1).unwrap_or(&0) as usize;
-        if k_up != d_model || h_up == 0 {
+        let hidden_dim = w_up.shape[1] as usize;
+        if w_gate.shape[1] != w_up.shape[1] {
             anyhow::bail!(
-                "w_up shape invalid: expected [d_model, H], got {:?}",
-                w_up.shape
+                "w_gate shape invalid: width {} differs from w_up width {}",
+                w_gate.shape[1],
+                hidden_dim
             );
         }
-        let hidden_dim = h_up;
         // Down must be [hidden_dim, d_model]
         let h_down = *w_down.shape.first().unwrap_or(&0) as usize;
         let n_down = *w_down.shape.get(1).unwrap_or(&0) as usize;
@@ -348,26 +359,23 @@ impl LoadedModel {
             ffn_norm,
         })
     }
+    pub(crate) fn dedicated_lm_head(&self) -> Option<(&'static str, &DeviceTensorView)> {
+        ["output.weight", "lm_head.weight", "output"]
+            .into_iter()
+            .find_map(|name| self.device_tensor(name).map(|view| (name, view)))
+    }
+
     /// Map the language modeling head (output projection) tensor.
-    /// Prefers a dedicated output.weight/lm_head.weight [d_model, vocab] in F16.
-    /// If absent, accepts tied F16 embeddings only when they already have the
-    /// same GGUF-native [d_model, vocab] layout expected by the projection path.
+    /// Prefers a dedicated output.weight/lm_head.weight [d_model, vocab] in F16
+    /// or Q8_0. If absent, accepts tied F16/Q8_0 embeddings only when they
+    /// already have the same GGUF-native [d_model, vocab] layout expected by the
+    /// projection path.
     /// Returns (tensor name, tensor view, d_model, vocab, tied_to_embeddings).
     pub fn map_lm_head(&self) -> Result<(String, DeviceTensorView, usize, usize, bool)> {
         use crate::gguf::GgmlDType;
-        let candidates = vec![
-            "output.weight".to_string(),
-            "lm_head.weight".to_string(),
-            "output".to_string(),
-        ];
-        if let Ok(t) = self.find_tensor_any(&candidates) {
-            let name = candidates
-                .iter()
-                .find(|candidate| self.device_tensor(candidate).is_some())
-                .context("lm_head tensor name not found after candidate match")?
-                .clone();
-            if t.dtype != GgmlDType::F16 {
-                anyhow::bail!("lm_head expected F16, got {:?}", t.dtype);
+        if let Some((name, t)) = self.dedicated_lm_head() {
+            if t.dtype != GgmlDType::F16 && t.dtype != GgmlDType::Q8_0 {
+                anyhow::bail!("lm_head expected F16 or Q8_0, got {:?}", t.dtype);
             }
             if t.shape.len() != 2 {
                 anyhow::bail!(
@@ -383,7 +391,16 @@ impl LoadedModel {
                     t.shape
                 );
             }
-            return Ok((name, t.clone(), d_model, vocab, false));
+            anyhow::ensure!(
+                d_model == self.model_config.embedding_length as usize
+                    && vocab == self.model_config.vocab_size as usize,
+                "lm_head {name} shape {:?} does not match model width and vocabulary",
+                t.shape
+            );
+            if t.dtype == GgmlDType::Q8_0 {
+                t.validate_q8_matrix(name, d_model, vocab)?;
+            }
+            return Ok((name.to_owned(), t.clone(), d_model, vocab, false));
         }
         let embedding_candidates = vec![
             "tok_embeddings.weight".to_string(),
@@ -397,9 +414,9 @@ impl LoadedModel {
                 .find(|candidate| self.device_tensor(candidate).is_some())
                 .context("embedding tensor name not found after candidate match")?
                 .clone();
-            if t.dtype != GgmlDType::F16 {
+            if t.dtype != GgmlDType::F16 && t.dtype != GgmlDType::Q8_0 {
                 anyhow::bail!(
-                    "tied lm_head requires F16 embeddings when output head is absent; tensor {name} has {:?}",
+                    "tied lm_head requires F16 or Q8_0 embeddings when output head is absent; tensor {name} has {:?}",
                     t.dtype
                 );
             }
@@ -419,11 +436,13 @@ impl LoadedModel {
                     t.shape
                 );
             }
+            if t.dtype == GgmlDType::Q8_0 {
+                t.validate_q8_matrix(&name, d_model, vocab)?;
+            }
             return Ok((name, t.clone(), d_model, vocab, true));
         }
         anyhow::bail!(
-            "output projection tensor not found; expected one of {} or tied F16 embeddings in [d_model, vocab] layout",
-            candidates.join(", ")
+            "output projection tensor not found; expected output.weight, lm_head.weight, output or tied F16/Q8_0 embeddings in [d_model, vocab] layout"
         )
     }
 

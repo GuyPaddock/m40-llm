@@ -10,6 +10,22 @@ use anyhow::Context;
 use anyhow::Result;
 use std::ffi::c_void;
 
+pub(crate) enum Prediction {
+    Logits(Vec<f32>),
+    #[cfg(feature = "cuda")]
+    Greedy(u32),
+}
+
+#[cfg(feature = "cuda")]
+impl Prediction {
+    pub(crate) fn into_logits(self) -> Result<Vec<f32>> {
+        match self {
+            Self::Logits(row) => Ok(row),
+            Self::Greedy(_) => anyhow::bail!("expected a complete logit vector"),
+        }
+    }
+}
+
 impl LoadedModel {
     /// # Safety
     /// Compute logits = H (1xD f32) × W^T (D×V f16) -> (1xV f32) using device GEMM and return host Vec<f32>.
@@ -60,6 +76,21 @@ impl LoadedModel {
         d_logits: *mut c_void,
         d_norm_hidden: Option<*mut c_void>,
     ) -> Result<Vec<f32>> {
+        self.predict_from_hidden_into(d_hidden_f32, d_logits, d_norm_hidden, None)?
+            .into_logits()
+    }
+
+    /// # Safety
+    /// Same scratch contract as logits_from_hidden_into. A supplied
+    /// token slot must be separate from logits and both hidden buffers.
+    #[cfg(feature = "cuda")]
+    pub(crate) unsafe fn predict_from_hidden_into(
+        &self,
+        d_hidden_f32: *const c_void,
+        d_logits: *mut c_void,
+        d_norm_hidden: Option<*mut c_void>,
+        token: Option<&DeviceBuffer>,
+    ) -> Result<Prediction> {
         let (name, lm, d_model, vocab, _) = self.map_lm_head()?;
         let d_w = self.tensor_device_ptr(&name, &lm)?;
         // Ensure any decode-stream work producing the final hidden state has
@@ -99,7 +130,19 @@ impl LoadedModel {
         )
         .with_context(|| format!("lm_head GEMM failed: m=1 n={vocab} k={d_model} tensor={name}"))?;
         timing::log("logits.lm_head_gemm", gemm_start.elapsed());
-        self.cuda.synchronize_stream(CudaStream::Prefill)?;
+        if let Some(slot) = token {
+            anyhow::ensure!(
+                lm.dtype == crate::gguf::GgmlDType::Q8_0,
+                "device sampling requires a Q8 head"
+            );
+            // The native Q8 head produces logits on the prefill stream.
+            // The synchronous token read also fences a full-row fallback.
+            if let Some(id) = self.cuda.q8_greedy_token(d_logits, vocab, slot)? {
+                return Ok(Prediction::Greedy(id));
+            }
+        } else {
+            self.cuda.synchronize_stream(CudaStream::Prefill)?;
+        }
         let bytes_logits = vocab
             .checked_mul(std::mem::size_of::<f32>())
             .context("logits byte size overflow")?;
@@ -112,16 +155,21 @@ impl LoadedModel {
         for ch in host.chunks_exact(4) {
             logits.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
         }
-        Ok(logits)
+        Ok(Prediction::Logits(logits))
     }
 
     /// # Safety
-    /// Compute logits from a device hidden state. Prefer GPU GEMM with lm_head when present; otherwise fallback
-    /// to host-side dot with per-row copies from tok_embeddings.
+    /// The hidden pointer must address d_model aligned f32 values on the device
+    /// in CUDA builds or in host memory in non-CUDA builds.
     pub unsafe fn logits_from_hidden(&self, d_hidden_f32: *const c_void) -> Result<Vec<f32>> {
         #[cfg(feature = "cuda")]
         let total_start = std::time::Instant::now();
-        if let Ok((name, lm, d_model, vocab, _)) = self.map_lm_head() {
+        let head = match self.map_lm_head() {
+            Ok(head) => Some(head),
+            Err(error) if self.dedicated_lm_head().is_some() => return Err(error),
+            Err(_) => None,
+        };
+        if let Some((name, lm, d_model, vocab, _)) = head {
             #[cfg(not(feature = "cuda"))]
             let _ = &name;
             #[cfg(feature = "cuda")]
@@ -153,32 +201,41 @@ impl LoadedModel {
             }
             #[cfg(not(feature = "cuda"))]
             {
-                // Host path: compute logits = hidden (1xD f32) × W (D×V f16) on CPU using host-stored weights
-                // SAFETY: treat d_hidden_f32 as host pointer to D f32s in non-CUDA builds
-                let hidden_bytes =
-                    unsafe { std::slice::from_raw_parts(d_hidden_f32 as *const u8, d_model * 4) };
-                let mut hidden = vec![0f32; d_model];
-                for (i, ch) in hidden_bytes.chunks_exact(4).enumerate() {
-                    hidden[i] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
-                }
-                // Weights are row-major [D, V] in f16
-                let off = lm.byte_offset as usize;
-                let w_bytes = &self.host_weights[off..off + d_model * vocab * 2];
-                let mut logits = vec![0f32; vocab];
-                for (col, logit_ref) in logits.iter_mut().enumerate().take(vocab) {
-                    let mut acc = 0f32;
-                    let mut idx = col * d_model * 2;
-                    for &hidden_val in hidden.iter().take(d_model) {
-                        let lo = w_bytes[idx] as u16;
-                        let hi = w_bytes[idx + 1] as u16;
-                        let bits = lo | (hi << 8);
-                        let w = half::f16::from_bits(bits).to_f32();
-                        acc += hidden_val * w;
-                        idx += 2;
+                let hidden =
+                    unsafe { std::slice::from_raw_parts(d_hidden_f32.cast::<f32>(), d_model) };
+                let off = usize::try_from(lm.byte_offset)?;
+                let weights = self
+                    .host_weights
+                    .get(off..)
+                    .and_then(|blob| blob.get(..lm.nbytes))
+                    .ok_or_else(|| anyhow::anyhow!("output head exceeds host weight storage"))?;
+                let dot = |row: &[u8]| -> Result<f32> {
+                    match lm.dtype {
+                        crate::gguf::GgmlDType::F16 => Ok(hidden
+                            .iter()
+                            .zip(row.chunks_exact(2))
+                            .fold(0.0, |sum, (x, b)| {
+                                sum + x * half::f16::from_le_bytes([b[0], b[1]]).to_f32()
+                            })),
+                        crate::gguf::GgmlDType::Q8_0 => Ok(hidden
+                            .iter()
+                            .zip(super::embeddings::q8_values(row))
+                            .fold(0.0, |sum, (x, w)| sum + x * w)),
+                        other => anyhow::bail!("unsupported host head dtype {other:?}"),
                     }
-                    *logit_ref = acc;
-                }
-                return Ok(logits);
+                };
+                let stride = weights
+                    .len()
+                    .checked_div(vocab)
+                    .ok_or_else(|| anyhow::anyhow!("empty vocabulary"))?;
+                anyhow::ensure!(
+                    stride > 0
+                        && weights.len().is_multiple_of(vocab)
+                        && (lm.dtype != crate::gguf::GgmlDType::F16
+                            || d_model.checked_mul(2) == Some(stride)),
+                    "invalid output column stride"
+                );
+                return weights.chunks_exact(stride).map(dot).collect();
             }
         }
         // Fallback: use tok_embeddings^T as lm_head on host
@@ -189,20 +246,29 @@ impl LoadedModel {
             "token_embd".to_string(),
             "token_embeddings.weight".to_string(),
         ])?;
-        if tok.shape.len() != 2 {
-            anyhow::bail!("embeddings must be rank-2 [vocab, d_model]");
+        if tok.dtype != crate::gguf::GgmlDType::F16
+            || tok.shape
+                != [
+                    u64::from(self.model_config.vocab_size),
+                    u64::from(self.model_config.embedding_length),
+                ]
+        {
+            anyhow::bail!("fallback embeddings must be F16 [vocab, d_model]");
         }
         let vocab = tok.shape[0] as usize;
         let d_model = tok.shape[1] as usize;
-        let bytes_d = d_model * std::mem::size_of::<f32>();
-        // Copy hidden to host
-        let mut out_h = vec![0u8; bytes_d];
-        self.cuda
-            .memcpy_d2h(out_h.as_mut_ptr() as *mut c_void, d_hidden_f32, bytes_d)?;
-        let mut out_f = vec![0f32; d_model];
-        for (i, ch) in out_h.chunks_exact(4).enumerate() {
-            out_f[i] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
-        }
+        #[cfg(feature = "cuda")]
+        let out_f = {
+            let mut hidden = vec![0f32; d_model];
+            self.cuda.memcpy_d2h(
+                hidden.as_mut_ptr().cast(),
+                d_hidden_f32,
+                std::mem::size_of_val(hidden.as_slice()),
+            )?;
+            hidden
+        };
+        #[cfg(not(feature = "cuda"))]
+        let out_f = unsafe { std::slice::from_raw_parts(d_hidden_f32.cast::<f32>(), d_model) };
         use half::f16;
         let row_bytes = d_model * 2;
         let mut logits = vec![0f32; vocab];

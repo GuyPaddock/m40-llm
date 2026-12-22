@@ -2,6 +2,7 @@
 
 mod batch;
 mod embeddings;
+mod execution_weights;
 mod forward;
 mod gemm;
 mod kv;
@@ -21,7 +22,10 @@ pub use batch::{
     VarlenPrefillTile, VarlenPrefillTileSelection,
 };
 #[cfg(feature = "cuda")]
+pub use execution_weights::{Q8ExecutionCache, Q8ExecutionStats};
+#[cfg(feature = "cuda")]
 pub use forward::{ForwardBatchItem, ForwardPrefillSequence};
 #[cfg(feature = "cuda")]
 pub use kv::with_exact_block_staging;
+pub(crate) use logits::Prediction;
 pub use types::{DeviceTensorView, LoadedModel, ModelConfig, StandardLayerWeights};

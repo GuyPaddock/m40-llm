@@ -57,3 +57,84 @@ fn e2e_decode_tokens_cpu_identity() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn legacy_tied_logits_read_the_supplied_host_vector() -> Result<()> {
+    let cfg = tiny_gguf::TinyGgufConfig {
+        vocab: 128,
+        d_model: 32,
+        ..Default::default()
+    };
+    let (mut gguf, bytes) = tiny_gguf::make_identity_tiny_gguf(cfg.clone());
+    gguf.tensors.retain(|t| t.name != "output.weight");
+    let model = LoadedModel::from_gguf(gguf, bytes, -1)?;
+    let mut hidden = vec![0.0f32; cfg.d_model];
+    hidden[17] = -2.0;
+    hidden[23] = 3.0;
+    let logits = unsafe { model.logits_from_hidden(hidden.as_ptr().cast())? };
+    hidden.resize(cfg.vocab, 0.0);
+    assert_eq!(logits, hidden);
+    Ok(())
+}
+
+#[test]
+fn invalid_dedicated_head_cannot_fall_back_to_compatible_embeddings() -> Result<()> {
+    use m40_llm::gguf::GgmlDType;
+    let cfg = tiny_gguf::TinyGgufConfig {
+        vocab: 128,
+        d_model: 32,
+        ..Default::default()
+    };
+    let (mut gguf, bytes) = tiny_gguf::make_identity_tiny_gguf(cfg.clone());
+    let embeddings = gguf
+        .tensors
+        .iter_mut()
+        .find(|t| t.name == "tok_embeddings.weight")
+        .unwrap();
+    embeddings.shape.swap(0, 1);
+    let hidden = vec![1.0f32; cfg.vocab];
+    let mut model = LoadedModel::from_gguf(gguf, bytes, -1)?;
+    let mut head = model.device_tensors.remove("output.weight").unwrap();
+    assert!(model.map_lm_head()?.4);
+    for alias in ["output.weight", "lm_head.weight", "output"] {
+        head.dtype = GgmlDType::F32;
+        model.device_tensors.insert(alias.into(), head.clone());
+        let error = unsafe { model.logits_from_hidden(hidden.as_ptr().cast()) }.unwrap_err();
+        assert!(error.to_string().contains("F32"), "{error}");
+        let mut malformed = model.device_tensors.remove(alias).unwrap();
+        malformed.dtype = GgmlDType::F16;
+        malformed.shape.swap(0, 1);
+        model.device_tensors.insert(alias.into(), malformed);
+        let error = unsafe { model.logits_from_hidden(hidden.as_ptr().cast()) }.unwrap_err();
+        assert!(error.to_string().contains("shape"), "{error}");
+        model.device_tensors.remove(alias);
+    }
+    Ok(())
+}
+
+#[test]
+fn native_embedding_orientation_uses_model_width_on_host() -> Result<()> {
+    use m40_llm::generate::{generate_text, GenerateOptions, PromptFormat};
+    use m40_llm::kv_compression::KvCompressionConfig;
+    let cfg = tiny_gguf::TinyGgufConfig {
+        vocab: 128,
+        d_model: 96,
+        ..Default::default()
+    };
+    let (gguf, bytes) = tiny_gguf::make_tied_identity_tiny_gguf(cfg);
+    let model = LoadedModel::from_gguf(gguf, bytes, -1)?;
+    let result = generate_text(
+        &model,
+        GenerateOptions {
+            prompt: "A".into(),
+            prompt_format: PromptFormat::Raw,
+            max_tokens: Some(2),
+            top_k: Some(1),
+            seed: Some(0),
+            kv_compression: KvCompressionConfig::dense_reference(),
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(&result.token_ids[result.prompt_token_len..], &[65, 65]);
+    Ok(())
+}
