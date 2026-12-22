@@ -5,6 +5,7 @@ use m40_llm::{cuda::CudaContext, profile};
 /// Uploaded weights survive intermediate context clones and are freed/accounted
 /// exactly once when the final owner drops, including across successive models.
 #[test]
+#[ignore = "requires Tesla M40 (sm_52) hardware"]
 fn test_uploaded_weights_drop_restores_accounting_after_last_owner() -> Result<()> {
     let initial = CudaContext::total_device_bytes();
     for bytes in [16, 32] {

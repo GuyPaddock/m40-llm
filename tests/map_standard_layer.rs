@@ -518,6 +518,7 @@ fn kv_layer_sequence_append_uses_distinct_physical_slots() -> Result<()> {
 
 /// Both projections consume the same hidden width before the SwiGLU product.
 #[test]
+#[cfg_attr(all(feature = "cuda", nvcc), ignore = "requires CUDA hardware")]
 fn reject_nonzero_gate_width_mismatch() -> Result<()> {
     let mut model = make_model_with_layer(0, 32, 64, true)?;
     model
@@ -532,6 +533,7 @@ fn reject_nonzero_gate_width_mismatch() -> Result<()> {
 
 /// An extra dimension must not be silently discarded by the projection mapper.
 #[test]
+#[cfg_attr(all(feature = "cuda", nvcc), ignore = "requires CUDA hardware")]
 fn reject_rank_three_projection() -> Result<()> {
     let mut model = make_model_with_layer(0, 32, 64, true)?;
     model
@@ -547,6 +549,7 @@ fn reject_rank_three_projection() -> Result<()> {
 
 /// Each projection has its own block stride, including the wider down input.
 #[test]
+#[cfg_attr(all(feature = "cuda", nvcc), ignore = "requires CUDA hardware")]
 fn map_q8_projections_checks_all_seven_layouts() -> Result<()> {
     let mut model = make_model_with_layer(0, 32, 64, true)?;
     let mut count = 0;
@@ -575,6 +578,7 @@ fn map_q8_projections_checks_all_seven_layouts() -> Result<()> {
 
 /// A flat total of 1,024 elements does not make sixty-four 16-wide columns valid blocks.
 #[test]
+#[cfg_attr(all(feature = "cuda", nvcc), ignore = "requires CUDA hardware")]
 fn reject_incomplete_q8_projection_columns() -> Result<()> {
     let mut model = make_model_with_layer(0, 16, 64, true)?;
     let gate = model
@@ -589,6 +593,7 @@ fn reject_incomplete_q8_projection_columns() -> Result<()> {
 }
 
 #[test]
+#[cfg_attr(all(feature = "cuda", nvcc), ignore = "requires CUDA hardware")]
 fn reject_invalid_q8_heads_even_when_an_alternative_exists() -> Result<()> {
     let mut model = make_model_with_layer(0, 32, 64, true)?;
     let tok = model
